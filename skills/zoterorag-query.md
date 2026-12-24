@@ -150,7 +150,7 @@ FTS 无命中时会 LIKE 回退；该路径无 BM25，会降级为自定义分�
 
 建议包含：查询背景与数据来源；检索策略与关键文献（含 document_id / attachment_key）；分问题回答；表格汇总；无证据时明确说明。
 
-输出路径建议：`E:/ZoteroRAG/report/<YYYYMMDD>/报告标题.md`。
+用户指定的输出路径优先。默认在调用工作区使用 `report/<YYYYMMDD>/报告标题.md` 和 `.tmp/`，切换到工具目录前先解析这些路径。
 
 ## 常用命令速查
 
@@ -197,3 +197,7 @@ FTS 无命中时会 LIKE 回退；该路径无 BM25，会降级为自定义分�
 - **单模型**：单次向量查询只用一个 embedding profile。
 - **无结果**：换同义词、完整拼写、中英文、短语，或从元数据改走全文/向量；集合负例用于确认分区过滤正确。
 - **多附件**：同一文献可能有多份 PDF（双语/副本），结果中多条 attachment 属正常。
+
+## 只读辅助命令
+
+优先用 inspect-json、inspect-sqlite --view、inspect-duplicates 和 find-lines 检查响应、台账与解析文本，示例见 docs/USAGE.md。全文和向量检索默认合并相同 PDF 的命中副本。核对有效副本时可加 --include-duplicate-sources。metadata.duplicate_sources 中的 deleted 记录只供审计。

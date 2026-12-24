@@ -13,6 +13,7 @@ def fulltext_search(
     *,
     chunk_type: str | None = None,
     limit: int = 10,
+    include_duplicate_sources: bool = False,
     consumer: str = "llm_text",
     image_return: str = "none",
     rerank: bool = False,
@@ -26,16 +27,21 @@ def fulltext_search(
     """
 
     ensure_rerank_disabled(rerank)
-    rows = ledger.search_chunks_fulltext(
-        query,
-        chunk_type=chunk_type,
-        limit=limit,
-        sort_by=sort_by,
-        match_mode=match_mode,
-    )
-    identities = document_identities(ledger, (row["document_id"] for row in rows))
+    from .sources import select_hits
+
+    size = max(1, limit)
+    while True:
+        rows = ledger.search_chunks_fulltext(
+            query, chunk_type=chunk_type, limit=size, sort_by=sort_by, match_mode=match_mode,
+        )
+        identities = document_identities(ledger, (row["document_id"] for row in rows))
+        hits = select_hits(ledger, ((r, identities[r["document_id"]]) for r in rows),
+                           limit, include_duplicate_sources)
+        if len(hits) >= limit or len(rows) < size:
+            break
+        size *= 2
     results = []
-    for row in rows:
+    for row, identity in hits:
         images = []
         metadata = dict(row.get("metadata") or {})
         if row["chunk_type"] == "image":
@@ -60,7 +66,7 @@ def fulltext_search(
             },
             images=images,
         )
-        results.append(identities[row["document_id"]].enrich_result(result.to_dict()))
+        results.append(identity.enrich_result(result.to_dict()))
     return sanitize_results_for_consumer(
         results,
         consumer=consumer,  # type: ignore[arg-type]

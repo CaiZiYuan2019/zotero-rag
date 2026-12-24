@@ -580,6 +580,7 @@ def search_vector_index(
     query: str,
     mode: SearchMode,
     top_k: int = 10,
+    include_duplicate_sources: bool = False,
     consumer: str = "llm_text",
     image_return: str = "none",
     max_images: int = 5,
@@ -636,7 +637,7 @@ def search_vector_index(
         backend=resolved_backend,
     )
     try:
-        raw_results = store.search(query_vector, top_k=top_k, modality=modality)
+        raw_results = store.search(query_vector, top_k=None, modality=modality)
     finally:
         store.close()
     # A legacy index may store a parent or attachment alias as document_id.
@@ -644,10 +645,12 @@ def search_vector_index(
     chunk_documents = ledger.document_ids_for_chunks(row["chunk_id"] for row in raw_results)
     document_ids = [chunk_documents.get(row["chunk_id"], row["document_id"]) for row in raw_results]
     identities = document_identities(ledger, document_ids)
+    from ..search.sources import select_hits
+
     artifacts = {}
     results = []
-    for row, key in zip(raw_results, document_ids):
-        identity = identities[key]
+    hits = zip(raw_results, (identities[key] for key in document_ids))
+    for row, identity in select_hits(ledger, hits, top_k, include_duplicate_sources):
         if row["modality"] == "image" and identity.document_id not in artifacts:
             artifacts[identity.document_id] = ledger.get_normalized_artifact(identity.document_id)
         result = search_result_from_vector_row(row, artifact=artifacts.get(identity.document_id))

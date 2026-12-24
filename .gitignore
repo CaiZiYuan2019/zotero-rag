@@ -68,3 +68,9 @@ docs/DATA_HYGIENE_ISSUES_20260909.md
 
 #lock
 uv.lock
+
+# Optional local ripgrep and private audit notes
+/tools/*.exe
+/tools/*.zip
+/docs/ATTACHMENT_HASH_AUDIT_20261125.md
+.pytest_cache/

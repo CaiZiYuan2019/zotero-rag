@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import sqlite3
 from typing import Any
 
 from .backup import create_backup, plan_restore_backup, resolve_backup_manifest, restore_backup, verify_manifest_files
@@ -103,7 +104,9 @@ def _embedding_provider(profile: dict[str, Any], args: argparse.Namespace, proje
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zoterorag")
     parser.add_argument("--config", default="config/config.toml")
+    from . import inspect_tools
     sub = parser.add_subparsers(dest="command", required=True)
+    inspect_tools.register(sub)
 
     sub.add_parser("init-state", help="Create runtime directories and initialize state.sqlite.")
     sub.add_parser("status", help="Show runtime and state status.")
@@ -241,6 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     search_metadata.add_argument("--match-mode", default="all", choices=("all", "any"))
 
     search_fulltext = sub.add_parser("search-fulltext", help="Search normalized fulltext chunks without embeddings.")
+    search_fulltext.add_argument("--include-duplicate-sources", action="store_true")
     search_fulltext.add_argument("query")
     search_fulltext.add_argument("--chunk-type", default=None, choices=("text", "image"))
     search_fulltext.add_argument("--limit", type=int, default=10)
@@ -361,6 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("query")
         parser.add_argument("--mode", choices=("text", "multimodal"), default=default_mode)
         parser.add_argument("--profile", default=None)
+        parser.add_argument("--include-duplicate-sources", action="store_true")
         parser.add_argument("--top-k", type=int, default=10)
         parser.add_argument(
             "--consumer",
@@ -396,7 +401,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    config, ledger = initialize_runtime(args.config)
+    if args.command in {"inspect-json", "inspect-sqlite", "inspect-duplicates", "find-lines"}:
+        from . import inspect_tools
+        return inspect_tools.execute(args)
+    try:
+        config, ledger = initialize_runtime(args.config)
+    except sqlite3.OperationalError as exc:
+        if "readonly" not in str(exc).lower():
+            raise
+        emit({"ok": False, "error": str(exc), "hint": "Check state DB and directory permissions. "
+              "Use inspect-sqlite for read-only diagnostics without runtime initialization."})
+        return 1
     project_root = _find_project_root_for_env(Path(args.config))
     try:
         if args.command == "init-state":
@@ -680,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 results = fulltext_search(
                     ledger,
+                    include_duplicate_sources=args.include_duplicate_sources,
                     query=args.query,
                     chunk_type=args.chunk_type,
                     limit=args.limit,
@@ -958,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile = select_profile(ledger, profile_name=args.profile, mode=args.mode)
                 provider = _embedding_provider(profile, args, project_root)
                 results = search_vector_index(
+                    include_duplicate_sources=args.include_duplicate_sources,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
                     profile_name=profile["name"],

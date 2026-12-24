@@ -28,6 +28,7 @@ from ..config import AppConfig
 from ..db import StateLedger
 from ..index.lancedb_vector import warmup_lancedb_connection
 from ..runtime import initialize_runtime
+from ..inspect_tools import PRESETS, inspect_db, inspect_json
 from .tools import (
     McpToolContext,
     default_config_path,
@@ -47,6 +48,16 @@ SERVER_VERSION = "0.1.0"
 # JSON Schema for each exposed tool.  Keep these in sync with the signatures in
 # ``zoterorag.mcp.tools``.
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "zotero_rag_inspect_state": {
+        "type": "object", "additionalProperties": False,
+        "properties": {"view": {"type": "string", "enum": ["schema", *PRESETS]},
+                       "limit": {"type": "integer", "minimum": 1, "maximum": 200}},
+    },
+    "zotero_rag_inspect_json": {
+        "type": "object", "required": ["data"], "additionalProperties": False,
+        "properties": {"data": {}, "path": {"type": "string"},
+                       "limit": {"type": "integer", "minimum": 1, "maximum": 200}},
+    },
     "zotero_rag_status": {
         "type": "object",
         "properties": {},
@@ -117,6 +128,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "description": "Optional vector profile name.",
             },
             "top_k": {"type": "integer", "default": 10},
+            "include_duplicate_sources": {"type": "boolean", "default": False},
             "include_metadata": {
                 "type": "boolean",
                 "default": False,
@@ -141,6 +153,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "query_text": {"type": "string", "description": "Text query."},
+            "include_duplicate_sources": {"type": "boolean", "default": False},
             "query_image": {
                 "type": "object",
                 "description": "Optional query image descriptor with type='file_path' or 'base64'.",
@@ -193,6 +206,8 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
+    "zotero_rag_inspect_state": "Inspect the local ledger via a fixed read-only view.",
+    "zotero_rag_inspect_json": "Inspect supplied JSON at a dotted path, including numeric list indices.",
     "zotero_rag_status": "Return ZoteroRAG runtime status, state summary, and ingest progress.",
     "zotero_rag_list_models": "List available embedding model profiles.",
     "zotero_rag_metadata_search": "Search Zotero metadata only (no fulltext or vectors). Supports author/date/collection/tag/DOI/journal filters and sort_by including bm25.",
@@ -204,6 +219,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 }
 
 TOOL_FUNCTIONS: dict[str, Any] = {
+    "zotero_rag_inspect_state": lambda context, view="schema", limit=20: inspect_db(
+        context.config.paths.state_db, view, limit),
+    "zotero_rag_inspect_json": lambda context, data, path="", limit=20: inspect_json(data, path, limit),
     "zotero_rag_status": zotero_rag_status,
     "zotero_rag_list_models": zotero_rag_list_models,
     "zotero_rag_metadata_search": zotero_rag_metadata_search,

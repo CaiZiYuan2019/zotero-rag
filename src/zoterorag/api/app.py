@@ -476,6 +476,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             return {
                 "results": fulltext_search(
                     ledger,
+                    include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     query=str(payload["query"]),
                     chunk_type=payload.get("chunk_type"),
                     limit=_clamp_int(payload.get("limit", payload.get("top_k", 10)), 10, MAX_TOP_K),
@@ -500,6 +501,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             provider = explicit_embedding_provider(payload, profile, project_root)
             return {
                 "results": search_vector_index(
+                    include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
                     profile_name=profile["name"],
@@ -532,6 +534,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             provider = explicit_embedding_provider(payload, profile, project_root)
             return {
                 "results": search_vector_index(
+                    include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
                     profile_name=profile["name"],

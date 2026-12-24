@@ -64,6 +64,8 @@ async def test_mcp_list_tools(server):
     client, _ = server
     response = await client.list_tools()
     assert {tool.name for tool in response.tools} == {
+        "zotero_rag_inspect_state",
+        "zotero_rag_inspect_json",
         "zotero_rag_status",
         "zotero_rag_list_models",
         "zotero_rag_list_collections",
@@ -73,6 +75,14 @@ async def test_mcp_list_tools(server):
         "zotero_rag_search_multimodal",
         "zotero_rag_get_document",
     }
+
+
+async def test_inspection_tools(server):
+    client, _ = server
+    result = await client.call_tool("zotero_rag_inspect_json", {"data": {"items": [1]}, "path": "items"})
+    assert json.loads(result.content[0].text)["length"] == 1
+    result = await client.call_tool("zotero_rag_inspect_state", {"view": "duplicates"})
+    assert json.loads(result.content[0].text)["rows"] == []
 
 
 async def test_mcp_call_status_tool(server):

@@ -31,6 +31,7 @@ def build_scanner_fixture_db(path: Path) -> None:
                 dateModified TEXT,
                 libraryID INTEGER
             );
+            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
             CREATE TABLE itemAttachments (
                 itemID INTEGER PRIMARY KEY,
                 parentItemID INTEGER,
@@ -208,6 +209,27 @@ class ZoteroScannerTests(unittest.TestCase):
             row["attachment_key"]: row
             for row in ledger.list_attachments(limit=100)
         }
+
+    def test_trash_and_empty_scan_guard(self):
+        with workspace_tmpdir("trash-") as root:
+            shadow, storage = self.build_fixture(root)
+            ledger = StateLedger(root / "state.sqlite")
+            conn = sqlite3.connect(shadow)
+            try:
+                scan_shadow_to_ledger(shadow, storage, ledger)
+                conn.executescript("INSERT INTO deletedItems VALUES (1),(4);")
+                scan_shadow_to_ledger(shadow, storage, ledger, limit=1)
+                self.assertEqual("included_auto", ledger.get_attachment("ATTNORM")["classification"])
+                scan_shadow_to_ledger(shadow, storage, ledger)
+                for key in ("ATTNORM", "ATTDUAL"):
+                    self.assertEqual("deleted", ledger.get_attachment(key)["classification"])
+                conn.executescript("DELETE FROM itemAttachments;")
+                with self.assertRaisesRegex(ValueError, "empty full"):
+                    scan_shadow_to_ledger(shadow, storage, ledger)
+                self.assertNotEqual("deleted", ledger.get_attachment("ATTORPH")["classification"])
+            finally:
+                conn.close()
+                ledger.close()
 
     def test_scan_persists_expected_classifications_and_summary(self) -> None:
         with workspace_tmpdir("zotero-scan-") as root:

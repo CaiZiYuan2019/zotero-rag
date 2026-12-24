@@ -1803,6 +1803,8 @@ class StateLedger:
         if filters.classification is not None:
             where.append("classification = ?")
             params.append(filters.classification)
+        else:
+            where.append("classification != 'deleted'")
         if filters.item_type is not None:
             where.append("lower(coalesce(item_type, '')) = ?")
             params.append(filters.item_type.casefold())
@@ -2284,6 +2286,15 @@ class StateLedger:
                 "SELECT attachment_key FROM attachments WHERE parent_key = ? LIMIT 2", (parent_key,)
             ).fetchall()
         return rows[0]["attachment_key"] if len(rows) == 1 else None
+
+    def retrieval_sources(self):
+        with self._lock:
+            return self.conn.execute("""
+                SELECT n.document_id, e.pdf_sha256
+                FROM normalized_artifacts n LEFT JOIN extract_jobs e ON e.job_id=n.extract_job_id
+            """).fetchall(), dict(self.conn.execute(
+                "SELECT attachment_key, classification FROM attachments"
+            ).fetchall())
 
     def document_ids_for_chunks(self, chunk_ids: Iterable[str]) -> dict[str, str]:
         keys = list(dict.fromkeys(chunk_ids))

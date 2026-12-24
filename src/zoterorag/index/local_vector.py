@@ -427,7 +427,7 @@ class LocalVectorStore:
     def search(
         self,
         query_vector: list[float],
-        top_k: int = 10,
+        top_k: int | None = 10,
         modality: str | None = None,
     ) -> list[dict[str, Any]]:
         if len(query_vector) != self.dimension:

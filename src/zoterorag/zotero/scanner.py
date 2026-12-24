@@ -39,6 +39,8 @@ def scan_shadow_to_ledger(
     try:
         review_rules = ledger.review_rule_map()
         attachments = shadow.list_attachments(limit=limit)
+        if limit is None and not attachments and ledger.list_attachments(limit=1):
+            raise ValueError("empty full shadow scan, refusing to mark all attachments deleted")
         classified = [
             classify_attachment(attachment, storage_dir, review_rules=review_rules)
             for attachment in attachments

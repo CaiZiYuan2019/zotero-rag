@@ -23,6 +23,7 @@ def build_minimal_zotero_db(path: Path) -> None:
                 dateModified TEXT,
                 libraryID INTEGER
             );
+            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
             CREATE TABLE itemAttachments (
                 itemID INTEGER PRIMARY KEY,
                 parentItemID INTEGER,

@@ -248,6 +248,8 @@ class ZoteroShadow:
             LEFT JOIN itemData doi ON COALESCE(p.itemID, a.itemID) = doi.itemID
                 AND doi.fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'DOI')
             LEFT JOIN itemDataValues doiv ON doi.valueID = doiv.valueID
+            WHERE NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = ia.itemID)
+              AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID = ia.parentItemID)
             ORDER BY a.itemID
         """
         params: tuple[int, ...] = ()
@@ -324,6 +326,7 @@ class ZoteroShadow:
 
     def pdf_count(self) -> int:
         row = self.conn.execute(
-            "SELECT count(*) AS n FROM itemAttachments WHERE contentType = 'application/pdf'"
+            "SELECT count(*) AS n FROM itemAttachments ia WHERE contentType = 'application/pdf' "
+            "AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID IN (ia.itemID, ia.parentItemID))"
         ).fetchone()
         return int(row["n"])

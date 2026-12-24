@@ -1105,3 +1105,24 @@ shadow DB ──→ scan/classify ──→ attachments (state DB)
 | `sqlite-local` | `data/vector_store/<profile>/vectors.sqlite` | 零依赖，适合测试/中小型库 |
 
 通过 `open_vector_store(path, backend="sqlite-local"|"lancedb")` 工厂函数统一创建；未指定时默认为 `lancedb`。
+
+## 检索副本与本地只读工具
+
+全文、文本向量和图像向量检索默认排除台账中已删除的附件，按提取时的完整 PDF SHA-256 选择命中副本。优先选择 included_auto，再按最高命中分和附件键排序。同一副本的不同分块仍可分别命中。metadata.duplicate_sources 列出其他规范化副本及状态，可能包含已删除的历史来源。摘要缺失时保留命中并标注 metadata.dedup_warning。使用 --include-duplicate-sources 可分别返回有效副本，API 和 MCP 对应 include_duplicate_sources=true。元数据和集合查询保留独立书目记录。
+
+旧库需要执行一次完整的 zoterorag resync-metadata 才能同步父条目和附件的回收站状态。有限扫描不标记缺失项。已有台账遇到空扫描会停止同步，需核实数据源。无需重做 OCR 或向量索引。
+
+以下命令以 UTF-8 JSON 输出，默认限制 20 行，最多 200 行、64 KiB。命令可从项目根目录运行，跨目录时在子命令前传 --config 指定配置。独立入口可将 zoterorag 换成 python -m zoterorag.inspect_tools 或安装后的 zoterorag-inspect。
+
+~~~powershell
+zoterorag inspect-json .tmp/results.json --path results.0.metadata
+zoterorag inspect-sqlite --view schema
+zoterorag inspect-sqlite --view indexes
+zoterorag inspect-sqlite --sql 'SELECT document_id, chunk_id FROM chunks WHERE document_id=?' --params '["DOC"]'
+zoterorag inspect-duplicates --limit 100
+zoterorag find-lines .tmp/results.json 'document_id'
+~~~
+
+inspect-json 对对象返回键，对数组返回样本，对标量返回值。inspect-sqlite 支持 schema、attachments、jobs、documents、indexes、duplicates，默认使用状态库，CLI 可用 --db 指定可信本机 SQLite 文件。自定义查询限单条只读 SELECT 或 WITH，函数有白名单。MCP 只开放 zotero_rag_inspect_state 的预设视图和 zotero_rag_inspect_json 的内联数据。独立检查命令跳过运行时初始化和数据库迁移。
+
+find-lines 在单个 UTF-8 文本中逐行匹配固定字符串。优先使用 PATH 的 rg，Windows 可手工把可信的 ripgrep 解压至项目 tools/rg.exe，缺失时使用 Python。可执行文件和压缩包仅供本地使用，不随源码发布。可用 rg --version 和 Get-FileHash tools/rg.exe 记录版本及摘要。
