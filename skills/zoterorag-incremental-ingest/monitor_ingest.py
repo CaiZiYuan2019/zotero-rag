@@ -9,7 +9,7 @@ terminal status (and exits). Designed to be driven by a Monitor/cron-style
 wrapper so a long ingest can be watched without polling by hand.
 
 Environment overrides:
-    ZOTERORAG_STATE_DB               default "file:data/state/state.sqlite?mode=ro"
+    ZOTERORAG_STATE_DB               default from the project config (read-only)
     ZOTERORAG_MONITOR_POLL_SECONDS   default 180
 
 Notes:
@@ -24,11 +24,22 @@ Notes:
 """
 
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import time
 
-DB = os.environ.get("ZOTERORAG_STATE_DB", "file:data/state/state.sqlite?mode=ro")
+def state_db_uri():
+    if explicit := os.environ.get("ZOTERORAG_STATE_DB"):
+        return explicit
+    from zoterorag.config import load_config
+
+    default = Path(__file__).resolve().parents[2] / "config/config.toml"
+    config = load_config(os.environ.get("ZOTERORAG_CONFIG", default))
+    return config.paths.state_db.resolve().as_uri() + "?mode=ro"
+
+
+DB = state_db_uri()
 POLL_SECONDS = int(os.environ.get("ZOTERORAG_MONITOR_POLL_SECONDS", "180"))
 
 # Extract states that mean "this document's extraction is finished".

@@ -19,9 +19,10 @@ from .deepseek import (
     _verify_page_content,
 )
 from .deepseek_converter import convert_pages
+from .page_review import apply_page_review
 
 
-def read_cached_pages(pdf: Path, cache_dirs: Sequence[Path], doc):
+def read_cached_pages(pdf: Path, cache_dirs: Sequence[Path], doc, *, review_digests: dict[Path, str] | None = None):
     """Verify cached uploads against an open original before budgeting or replay."""
     import fitz
 
@@ -51,15 +52,21 @@ def read_cached_pages(pdf: Path, cache_dirs: Sequence[Path], doc):
                 raise ValueError("Wrong cached upload or page count")
         raw = directory / "response.json"
         body = json.loads(raw.read_text(encoding="utf-8"))
-        for page in _checked_pages(body, DEFAULT_PURPOSE, len(indices)):
+        checked = _checked_pages(body, DEFAULT_PURPOSE, len(indices))
+        checked, reviewed, digest = apply_page_review(
+            directory, request, checked,
+            expected_digest=review_digests[directory] if review_digests is not None else None,
+        )
+        for page in checked:
             index = indices[page["index"]]
             if index in pages:
                 raise ValueError(f"Duplicate source page {index + 1}")
-            if page["finish_reason"] != "stop":
+            if page["finish_reason"] != "stop" and page["index"] not in reviewed:
                 raise DeepSeekIncompleteResult(f"Truncated source page {index + 1}")
             pages[index] = {**page, "index": index}
         provenance.append(
-            {"selected_pages": selected, "response_sha256": sha256_file(raw)}
+            {"selected_pages": selected, "response_sha256": sha256_file(raw),
+             **({"page_review_sha256": digest} if digest else {})}
         )
     order = list(range(doc.page_count))
     if len(pages) != len(order):

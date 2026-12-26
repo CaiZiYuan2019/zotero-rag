@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from ..backup import create_backup, plan_restore_backup, resolve_backup_manifest
+from ..config.settings import find_env_root as _find_project_root
 from ..diagnostics import run_runtime_diagnostics
 from ..documents import get_document as get_document_record
 from ..documents import list_documents as list_document_records
@@ -80,16 +81,6 @@ def _job_flag(payload: dict[str, Any], name: str, default: bool = False) -> bool
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a JSON boolean")
     return value
-
-
-def _find_project_root(start: Path) -> Path:
-    path = start.resolve()
-    if path.is_file():
-        path = path.parent
-    for parent in [path, *path.parents]:
-        if (parent / "pyproject.toml").is_file() or (parent / ".git").is_dir():
-            return parent
-    return path.parent if path.name == "config" else path
 
 
 _ENV_BASENAME_ALLOWLIST = frozenset({".env"})
@@ -199,7 +190,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
 
     @app.get("/providers/status", dependencies=[Depends(require_access)])
     def providers_status() -> dict[str, Any]:
-        return provider_readiness(".env")
+        return provider_readiness(project_root / ".env")
 
     @app.get("/progress", dependencies=[Depends(require_access)])
     def progress(include_ingest_plan: bool = True, recent_limit: int = 10) -> dict[str, Any]:

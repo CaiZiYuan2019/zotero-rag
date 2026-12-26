@@ -16,7 +16,7 @@ from filelock import FileLock
 from ..pdf_pages import PDF_LOCK as _pdf_lock
 from .base import ExtractArtifact, ExtractJobState
 from .cache import canonical_selected_pages, sha256_file, stable_options_hash
-from .deepseek_converter import convert_pages
+from .deepseek_converter import convert_pages, parse_page
 from .segments import PageSegment, compute_page_segments
 
 ENDPOINT_URL = "https://api.deepseek.com/v1/tools/ocr"
@@ -154,8 +154,15 @@ def _verify_page_content(pages: list[dict], doc: Any, indices: list[int]) -> Non
     if doc.page_count != len(indices):
         raise DeepSeekIncompleteResult("OCR page map does not match upload")
     missing = []
+    invalid = []
     for page in pages:
         if page["text"].strip():
+            try:
+                for _, _, content in parse_page(page["text"]):
+                    if "<｜ref｜>" in content or "<｜box｜>" in content:
+                        raise ValueError("Unparsed layout marker")
+            except ValueError:
+                invalid.append(indices[page["index"]] + 1)
             continue
         pdf_page = doc[page["index"]]
         has_scan = any(
@@ -164,6 +171,8 @@ def _verify_page_content(pages: list[dict], doc: Any, indices: list[int]) -> Non
         )
         if has_scan or len(pdf_page.get_text().strip()) >= 80:
             missing.append(indices[page["index"]] + 1)
+    if invalid:
+        raise DeepSeekIncompleteResult(f"Invalid DeepSeek OCR layout on source pages {invalid}")
     if missing:
         raise DeepSeekIncompleteResult(f"Empty OCR for nonempty source pages {missing}")
 
@@ -242,6 +251,12 @@ class DeepSeekOCRProvider:
         with FileLock(str(output / ".deepseek.lock")):
             request_path = output / "request.json"
             response_path = output / "response.json"
+            manifest_path = output / "manifest.json"
+            if not response_path.exists() and (
+                (output / "page_review.json").exists() or manifest_path.exists()
+                or opts.get("page_review_sha256")
+            ):
+                raise DeepSeekIncompleteResult("Missing cached OCR response, review before resubmitting")
             upload = output / "upload.pdf"
             identity = {
                 "external_job_id": external_job_id,
@@ -294,7 +309,13 @@ class DeepSeekOCRProvider:
                 body = self._post(upload, purpose, api_key, timeout)
                 pages = _checked_pages(body, purpose, len(indices))
                 _write_json(response_path, body)
-            incomplete = [indices[p["index"]] + 1 for p in pages if p["finish_reason"] == "length"]
+            from .page_review import apply_page_review
+
+            pages, reviewed, review_digest = apply_page_review(
+                output, request, pages, expected_digest=opts.get("page_review_sha256")
+            )
+            incomplete = [indices[p["index"]] + 1 for p in pages
+                          if p["finish_reason"] == "length" and p["index"] not in reviewed]
             if incomplete:
                 raise DeepSeekIncompleteResult(
                     f"DeepSeek OCR finish_reason=length on source pages {incomplete}"
@@ -313,11 +334,11 @@ class DeepSeekOCRProvider:
                     image.replace(images_dir / image.name)
                 for filename in ("deepseek_content_list.json", "full.md"):
                     (stage / filename).replace(extract_dir / filename)
-            manifest_path = output / "manifest.json"
             _write_json(
                 manifest_path,
                 {
                     **request,
+                    **({"page_review_sha256": review_digest} if review_digest else {}),
                     "provider": self.name,
                     "provider_version": self.version,
                     "response_id": body.get("id"),

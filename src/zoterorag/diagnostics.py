@@ -45,7 +45,7 @@ def run_runtime_diagnostics(
             }
         ),
         "api_access": check_api_access(config),
-        "providers": check_provider_configuration(config.paths.data_dir.parent / ".env"),
+        "providers": check_provider_configuration((config.env_root or config.paths.data_dir.parent) / ".env"),
         "external_execution": {
             "ok": True,
             "mineru_executed": False,
@@ -126,7 +126,7 @@ def check_vector_indexes(
         path = Path(index["path"])
         item = {
             **index,
-            "path_exists": path.is_file(),
+            "path_exists": path.is_dir() if index["backend"] == "lancedb" else path.is_file(),
             "provenance": vector_index_provenance(ledger, index),
         }
         if verify_vectors:

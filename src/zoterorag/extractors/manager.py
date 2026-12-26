@@ -721,6 +721,8 @@ class ExtractionManager:
                 if external_job_id != expected_id:
                     raise ValueError("DeepSeek OCR job does not match the planned PDF or page range")
         options = payload.get("options") or {}
+        if isinstance(self.provider, DeepSeekOCRProvider):
+            options = {**options, "page_review_sha256": payload.get("page_review_sha256", "")}
         api_key = self._acquire_key_with_wait(prefer_alias=self._job_key_alias(job))
         if api_key is None and self.key_pool.has_keys():
             return ExtractionResult(

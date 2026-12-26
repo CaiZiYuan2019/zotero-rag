@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import mimetypes
 import random
 import threading
@@ -129,7 +130,7 @@ class Qwen3VLEmbeddingProvider:
         if isinstance(rate_limit_per_second, bool):
             raise ValueError(f"rate_limit_per_second must be a number >= 0, got {rate_limit_per_second!r}")
         rate_limit_per_second = float(rate_limit_per_second or 0.0)
-        if rate_limit_per_second < 0:
+        if not math.isfinite(rate_limit_per_second) or rate_limit_per_second < 0:
             raise ValueError(f"rate_limit_per_second must be >= 0, got {rate_limit_per_second!r}")
         self.api_key = api_key
         self.model = model
@@ -146,15 +147,10 @@ class Qwen3VLEmbeddingProvider:
         self.retry_backoff_factor = retry_backoff_factor
         self.retry_jitter = retry_jitter
         self.embed_workers = embed_workers
-        # Phase 1: HTTP-attempt pacing. The scope is this provider instance
-        # (one document-profile embedding pass) — not a global limiter. The
-        # bucket capacity is capped by the worker count so the initial burst
-        # can never exceed what the worker pool would have in flight anyway.
+        # Pace all HTTP attempts for this provider instance. Allow a single
+        # immediate request so starting a worker pool cannot cause a burst.
         self._rate_bucket = (
-            _TokenBucket(
-                rate_limit_per_second,
-                capacity=max(1.0, min(rate_limit_per_second, float(embed_workers))),
-            )
+            _TokenBucket(rate_limit_per_second, capacity=1.0)
             if rate_limit_per_second > 0
             else None
         )

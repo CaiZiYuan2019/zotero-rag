@@ -334,6 +334,9 @@ class ConcurrentEmbeddingTests(unittest.TestCase):
         self.assertLess(client.post_count, 50)
 
     def test_embed_workers_validation(self) -> None:
+        for rate in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Qwen3VLEmbeddingProvider(api_key="fake", rate_limit_per_second=rate)
         for bad in (0, -1, True, 1.5, "4"):
             with self.assertRaises(ValueError):
                 Qwen3VLEmbeddingProvider(api_key="sk-test", client=FakeQwenClient(dimension=2560), embed_workers=bad)
@@ -437,6 +440,7 @@ class RateLimitTests(unittest.TestCase):
             self.assertEqual(4, provider.embed_workers)
             self.assertIsNotNone(provider._rate_bucket)
             self.assertEqual(10.0, provider._rate_bucket.rate)
+            self.assertEqual(1.0, provider._rate_bucket.capacity)
 
     def test_build_qwen_provider_defaults_to_serial_unlimited(self) -> None:
         with workspace_tmpdir("qwen-build-") as tmpdir:

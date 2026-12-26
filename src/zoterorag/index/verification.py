@@ -191,7 +191,7 @@ def _verify_lancedb_store(
     dimension_errors = 0
     try:
         db = lancedb.connect(str(path))
-        from .lancedb_vector import _table_name
+        from .lancedb_vector import _table_name, _vector_batches
 
         table_name = _table_name(active_version)
         try:
@@ -200,21 +200,31 @@ def _verify_lancedb_store(
             # Broad because LanceDB raises varying exception types for missing tables.
             return 0, 0, 0, [f"missing_active_table:{table_name}:{exc}"]
 
-        rows = table.to_arrow().to_pylist()
-        rows = [r for r in rows if r.get("profile_name") == profile_name]
-        actual_chunks = len(rows)
-        actual_documents = len({r.get("document_id") for r in rows})
+        documents = set()
+        for rows, matrix in _vector_batches(table, expected_dimension):
+            if matrix is not None:
+                import numpy as np
 
-        for row in rows:
-            record_id = row.get("record_id", "unknown")
-            try:
-                vector = json.loads(row.get("vector_json", "[]"))
-            except json.JSONDecodeError:
-                errors.append(f"invalid_vector_json:{record_id}")
-                dimension_errors += 1
-                continue
-            if not isinstance(vector, list) or len(vector) != expected_dimension:
-                dimension_errors += 1
+                finite = np.isfinite(matrix).all(axis=1)
+            for i, row in enumerate(rows):
+                if row.get("profile_name") != profile_name:
+                    continue
+                documents.add(row.get("document_id"))
+                actual_chunks += 1
+                record_id = row.get("record_id", "unknown")
+                if matrix is not None:
+                    if not finite[i]:
+                        errors.append(f"nonfinite_vector:{record_id}")
+                    continue
+                try:
+                    vector = json.loads(row.get("vector_json", "[]"))
+                except (TypeError, json.JSONDecodeError):
+                    errors.append(f"invalid_vector_json:{record_id}")
+                    dimension_errors += 1
+                    continue
+                if not isinstance(vector, list) or len(vector) != expected_dimension:
+                    dimension_errors += 1
+        actual_documents = len(documents)
 
         if registered_documents != actual_documents:
             errors.append(f"document_count_mismatch:{registered_documents}!={actual_documents}")

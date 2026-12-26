@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import unittest
@@ -19,7 +20,8 @@ from zoterorag.extractors.deepseek import (
     DeepSeekOCRProvider,
     plan_deepseek_segments,
 )
-from zoterorag.extractors.replay import replay_deepseek
+from zoterorag.extractors.cache import sha256_file
+from zoterorag.extractors.replay import read_cached_pages, replay_deepseek
 from zoterorag.normalize.merge_extract_segments import merge_extract_segments
 
 try:
@@ -264,6 +266,91 @@ class DeepSeekProviderTests(unittest.TestCase):
         self.assertEqual("failed_manual_review", failed["state"])
         self.assertEqual("DeepSeekIncompleteResult", failed["error_code"])
         self.assertFalse((self.cache / job["cache_key"] / "manifest.json").exists())
+
+    def test_bad_layout_needs_page_review_without_key_cooldown(self):
+        from zoterorag.extractors.key_pool import ApiKeyRef, ExtractorKeyPool
+
+        self.client.post.return_value.json.return_value = result([
+            page(0, marker("text", "inverted", "0,800,500,400")),
+            page(1, "<｜ref｜>partial"),
+        ])
+        ledger = StateLedger(self.root / "state.sqlite")
+        self.addCleanup(ledger.close)
+        pool = ExtractorKeyPool([ApiKeyRef("test", "fixture")])
+        manager = ExtractionManager(ledger=ledger, provider=self.provider, cache_dir=self.cache, key_pool=pool)
+        job = manager.submit_only(ExtractionRequest(input_file=self.source, selected_pages="2,4")).job
+        with patch.object(pool, "mark_key_cooldown") as cooldown:
+            with self.assertRaisesRegex(DeepSeekIncompleteResult, r"source pages \[2, 4\]"):
+                manager.harvest(job["job_id"])
+            cooldown.assert_not_called()
+        self.assertEqual(ledger.get_extract_job(job_id=job["job_id"])["state"], "failed_manual_review")
+        self.assertTrue((self.cache / job["cache_key"] / "response.json").exists())
+
+    def test_reviewed_retry_is_pinned_and_does_not_repost(self):
+        job = self.job()
+        response = result([page(0, "unfinished", "length"), page(1), page(2), page(3)])
+        response["pages"][0]["review_method"] = "render_retry"  # Untrusted server flag.
+        self.client.post.return_value.json.return_value = response
+        with self.assertRaises(DeepSeekIncompleteResult):
+            self.fetch(job)
+        raw = self.cache / "response.json"
+        request = self.cache / "request.json"
+        digest = sha256_file(self.source)
+        retry = self.cache / "rescue" / "render-0123456789abcdef"
+        retry.mkdir(parents=True)
+        with fitz.open(self.source) as doc, fitz.open() as subset:
+            subset.insert_pdf(doc, from_page=0, to_page=0)
+            subset.save(retry / "upload.pdf")
+        subset_hash = sha256_file(retry / "upload.pdf")
+        req = dict(source_pdf_sha256=digest, uploaded_pdf_sha256=subset_hash,
+                   purpose=DEFAULT_PURPOSE, mode="original-page-render-v1",
+                   selected_pages="1", selected_original_page_indices=[0], parent_response_sha256=sha256_file(raw))
+        (retry / "request.json").write_text(json.dumps(req), encoding="utf-8")
+        (retry / "response.json").write_text(json.dumps(result([page(0, "recovered")])), encoding="utf-8")
+        review = dict(
+            version=1, source_pdf_sha256=digest, uploaded_pdf_sha256=digest,
+            request_sha256=sha256_file(request), response_sha256=sha256_file(raw),
+            retry=dict(folder=retry.name, request_sha256=sha256_file(retry / "request.json"),
+                       response_sha256=sha256_file(retry / "response.json"), uploaded_pdf_sha256=subset_hash),
+            pages=[dict(index=0, method="render_retry", text="recovered", original_finish_reason="length",
+                        text_sha256=hashlib.sha256(b"recovered").hexdigest())],
+        )
+        path = self.cache / "page_review.json"
+        path.write_text(json.dumps(review), encoding="utf-8")
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, "manifest"):
+            self.fetch(job)
+        pin = sha256_file(path)
+        (self.cache / "manifest.json").write_text(json.dumps({"page_review_sha256": pin}), encoding="utf-8")
+        artifact = self.fetch(job, page_review_sha256=pin)
+        self.assertEqual(pin, json.loads(artifact.manifest_path.read_bytes())["page_review_sha256"])
+        self.assertIn("recovered", (self.cache / "extract/full.md").read_text(encoding="utf-8"))
+        with fitz.open(self.source) as doc:
+            _, pages, origins = read_cached_pages(self.source, [self.cache], doc, review_digests={self.cache: pin})
+            self.assertEqual("length", pages[0]["finish_reason"])
+            self.assertEqual("recovered", pages[0]["text"])
+            self.assertEqual(pin, origins[0]["page_review_sha256"])
+            with self.assertRaisesRegex(DeepSeekIncompleteResult, "ledger"):
+                read_cached_pages(self.source, [self.cache], doc, review_digests={self.cache: ""})
+        self.assertEqual(sha256_file(raw), review["response_sha256"])
+        (retry / "response.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, "response.json"):
+            self.fetch(job)
+        raw.unlink()
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, "Missing cached"):
+            self.fetch(job)
+        self.client.post.assert_called_once()
+
+    def test_omission_review_cannot_rewrite_unrelated_text(self):
+        from zoterorag.extractors.page_review import _check_omissions
+
+        text = marker("text", "keep") + marker("image") + marker("text", "keep")
+        entry = dict(base_method="original", base_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                     omitted_images=[dict(index=0, bbox=[0, 0, 500, 500])],
+                     text=text.replace("image", "empty_image_box"))
+        _check_omissions(entry, page(0, text), None)
+        entry["text"] += " unrelated"
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, "non-crop edit"):
+            _check_omissions(entry, page(0, text), None)
 
     def test_full_text_restarts_after_local_failure(self):
         purpose = "text_recognition"

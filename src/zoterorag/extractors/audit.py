@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from contextlib import closing
 from decimal import Decimal
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -39,11 +40,17 @@ def _candidates(db_path, key):
             JOIN extract_jobs e ON e.job_id=n.extract_job_id ORDER BY n.updated_at""")
         }
         caches = defaultdict(list)
-        for digest, selected, path in conn.execute("""
-            SELECT pdf_sha256,selected_pages,artifact_dir FROM extract_jobs
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(extract_jobs)")}
+        payload = "payload_json" if "payload_json" in columns else "'{}'"
+        for digest, selected, path, raw in conn.execute(f"""
+            SELECT pdf_sha256,selected_pages,artifact_dir,{payload} FROM extract_jobs
             WHERE provider='deepseek' AND state IN ('downloaded','normalized') AND artifact_dir IS NOT NULL
             ORDER BY updated_at DESC"""):
-            caches[digest].append((selected, Path(path)))
+            try:
+                pin = json.loads(raw or "{}").get("page_review_sha256", "")
+            except (ValueError, AttributeError, TypeError):
+                pin = None
+            caches[digest].append((selected, Path(path), pin if isinstance(pin, str) else "invalid"))
         return list(map(dict, rows)), artifacts, caches
 
 
@@ -53,15 +60,16 @@ def _verified_cache(path, uploads):
         return []
     import fitz
 
-    candidates = [[p] for selected, p in uploads if not selected]
-    split = [p for selected, p in uploads if selected]
+    candidates = [[p] for selected, p, _ in uploads if not selected]
+    split = [p for selected, p, _ in uploads if selected]
+    review_digests = {p: pin for _, p, pin in uploads}
     if split:
         candidates.append(split)
     with PDF_LOCK, fitz.open(path) as doc:
         for group in candidates:
             try:
-                read_cached_pages(path, group, doc)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError):
+                read_cached_pages(path, group, doc, review_digests=review_digests)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, AttributeError):
                 continue
             return [p.name for p in group]
     return []

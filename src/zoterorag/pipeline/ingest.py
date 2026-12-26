@@ -696,6 +696,13 @@ def resume_ingest_job(
     """
     job = require_ingest_job(ledger, job_id)
     payload = dict(job.get("payload") or {})
+    # A manifest-based run can contain several separately checked PDFs.
+    # The ordinary planner cannot reproduce that scope from a single key.
+    if "scope" in payload or payload.get("manual_checked_batch"):
+        raise ValueError(
+            "Cannot resume a scoped batch as a regular ingest. "
+            "Use the original batch workflow or create a new checked plan for one attachment."
+        )
     check = payload.get("checked_source")
 
     if execute:

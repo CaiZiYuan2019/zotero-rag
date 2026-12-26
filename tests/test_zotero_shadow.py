@@ -181,6 +181,47 @@ def build_minimal_zotero_db(path: Path) -> None:
 
 
 class ZoteroShadowTests(unittest.TestCase):
+    def test_live_wal_preserves_commits_and_excludes_trashed_parents(self) -> None:
+        with workspace_tmpdir("zotero-live-") as root:
+            source = root / "desktop.sqlite"
+            shadow = root / "shadow.sqlite"
+            build_minimal_zotero_db(source)
+            with sqlite3.connect(source) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("UPDATE itemAttachments SET path='storage:current.pdf'")
+                writer.commit()
+                wal = Path(str(source) + "-wal")
+                before = (source.read_bytes(), wal.read_bytes())
+                writer.execute("INSERT INTO deletedItems SELECT itemID FROM items WHERE key='PARENT1'")
+                create_shadow_copy(source, shadow)
+                reader = ZoteroShadow(shadow)
+                try:
+                    self.assertEqual(reader.list_attachments()[0].relative_path, "storage:current.pdf")
+                finally:
+                    reader.close()
+                self.assertEqual(before, (source.read_bytes(), wal.read_bytes()))
+                writer.commit()
+                create_shadow_copy(source, shadow)
+                reader = ZoteroShadow(shadow)
+                try:
+                    self.assertEqual(reader.list_attachments(), [])
+                finally:
+                    reader.close()
+            writer.close()
+
+    def test_unstable_wal_leaves_existing_shadow_intact(self) -> None:
+        with workspace_tmpdir("zotero-changing-") as root:
+            source = root / "desktop.sqlite"
+            shadow = root / "shadow.sqlite"
+            build_minimal_zotero_db(source)
+            shadow.write_bytes(b"prior")
+            Path(str(source) + "-wal").write_bytes(b"changing")
+            with patch.object(shadow_module, "_digest", side_effect=lambda _: object()):
+                with self.assertRaises(shadow_module.ShadowCopyTimeout):
+                    create_shadow_copy(source, shadow, timeout_seconds=0.0001)
+            self.assertEqual(shadow.read_bytes(), b"prior")
+
     def test_create_shadow_copy_reads_source_read_only_and_supports_queries(self) -> None:
         with workspace_tmpdir("zotero-shadow-") as root:
             source = root / "zotero.sqlite"

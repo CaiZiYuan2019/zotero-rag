@@ -252,6 +252,7 @@ class AppConfig:
     vectors: VectorsConfig = field(default_factory=VectorsConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
     embedding_profiles: tuple[EmbeddingProfile, ...] = ()
+    env_root: Path | None = None
 
     def ensure_runtime_dirs(self) -> None:
         for path in (
@@ -372,6 +373,17 @@ def _project_root(config_path: Path) -> Path:
     return parent
 
 
+def find_env_root(start: Path) -> Path:
+    """Resolve the same project .env for providers, MCP and local diagnostics."""
+    path = start.resolve()
+    if path.is_file():
+        path = path.parent
+    for parent in [path, *path.parents]:
+        if (parent / "pyproject.toml").is_file() or (parent / ".git").is_dir():
+            return parent
+    return path.parent if path.name == "config" else path
+
+
 def load_config(path: str | Path = "config/config.toml") -> AppConfig:
     """Load and validate the application configuration from a TOML file.
 
@@ -453,6 +465,7 @@ def load_config(path: str | Path = "config/config.toml") -> AppConfig:
     )
     return AppConfig(
         paths=paths,
+        env_root=find_env_root(config_path),
         server=server,
         mcp=mcp,
         extract=extract,

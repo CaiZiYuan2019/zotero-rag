@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 import shutil
 import sqlite3
+from tempfile import TemporaryDirectory
 import time
 import uuid
 
@@ -48,10 +52,58 @@ class ShadowCopyTimeout(TimeoutError):
 
 
 def _readonly_sqlite_uri(path: Path, *, immutable: bool = False) -> str:
-    uri = f"file:{path.as_posix()}?mode=ro"
+    uri = path.resolve().as_uri() + "?mode=ro"
     if immutable:
         uri += "&immutable=1"
     return uri
+
+
+def _digest(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+@contextmanager
+def zotero_read_source(source: Path, *, timeout_seconds: float) -> Iterator[tuple[Path, bool]]:
+    """Read committed WAL frames even if Desktop holds an exclusive SQLite lock.
+
+    immutable=1 ignores the WAL. Copy an active database and its WAL together,
+    then let SQLite read the private copy and create its own shared-memory file.
+    Never checkpoint or create sidecars in the user's library.
+    """
+    wal = source.with_name(source.name + "-wal")
+    journal = source.with_name(source.name + "-journal")
+    if not wal.exists():
+        # A live rollback journal must be interpreted by SQLite under a lock.
+        yield source, not journal.exists()
+        return
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        with TemporaryDirectory(prefix="zotero-read-") as folder:
+            snapshot = Path(folder) / "source.sqlite"
+            copy_wal = snapshot.with_name(snapshot.name + "-wal")
+            try:
+                before = (_digest(source), _digest(wal))
+                shutil.copyfile(source, snapshot)
+                shutil.copyfile(wal, copy_wal)
+                stable = (
+                    not journal.exists()
+                    and before == (_digest(snapshot), _digest(copy_wal))
+                    and before == (_digest(source), _digest(wal))
+                )
+            except FileNotFoundError:
+                # A checkpoint can remove or rotate the WAL during capture.
+                stable = False
+            if stable:
+                yield snapshot, False
+                return
+        if not wal.exists():
+            yield source, False
+            return
+        if timeout_seconds > 0 and time.monotonic() >= deadline:
+            raise ShadowCopyTimeout(_timeout_message(timeout_seconds, "WAL"))
+        time.sleep(0.05)
 
 
 def create_shadow_copy(
@@ -77,21 +129,18 @@ def create_shadow_copy(
     tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
 
     try:
-        _backup_readonly_source(source, tmp, immutable=True, timeout_seconds=timeout_seconds)
-    except (sqlite3.OperationalError, ShadowCopyTimeout):
+        with zotero_read_source(source, timeout_seconds=timeout_seconds) as (path, immutable):
+            try:
+                _backup_readonly_source(path, tmp, immutable=immutable, timeout_seconds=timeout_seconds)
+            except (sqlite3.OperationalError, ShadowCopyTimeout):
+                if not immutable:
+                    raise
+                _cleanup_shadow_temp(tmp)
+                tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+                _backup_readonly_source(path, tmp, immutable=False, timeout_seconds=timeout_seconds)
+        tmp.replace(target)
+    finally:
         _cleanup_shadow_temp(tmp)
-        # Some live Zotero databases keep rollback-journal state that cannot be
-        # copied through an immutable connection. Retry with SQLite's read-only
-        # mode so the source is still never opened for writes, but SQLite can
-        # consult its journal sidecar while creating a consistent shadow.
-        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            _backup_readonly_source(source, tmp, immutable=False, timeout_seconds=timeout_seconds)
-        except (sqlite3.OperationalError, ShadowCopyTimeout, OSError):
-            _cleanup_shadow_temp(tmp)
-            raise
-
-    shutil.move(str(tmp), str(target))
     return target
 
 

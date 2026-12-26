@@ -10,6 +10,7 @@ from typing import Any
 from .backup import create_backup, plan_restore_backup, resolve_backup_manifest, restore_backup, verify_manifest_files
 from .api.server import serve_api, validate_serve_access
 from .config import load_config
+from .config.settings import find_env_root as _find_project_root_for_env
 from .diagnostics import run_runtime_diagnostics
 from .documents import get_document, list_documents
 from .embeddings import EmbeddingProvider, StubEmbeddingProvider, index_normalized_document, search_vector_index
@@ -1048,17 +1049,6 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Unhandled command: {args.command}", file=sys.stderr)
     return 2
-
-
-def _find_project_root_for_env(start: Path) -> Path:
-    """Locate the project root used to resolve relative --env paths."""
-    path = start.resolve()
-    if path.is_file():
-        path = path.parent
-    for parent in [path, *path.parents]:
-        if (parent / "pyproject.toml").is_file() or (parent / ".git").is_dir():
-            return parent
-    return path.parent if path.name == "config" else path
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 [paths]
 zotero_db = "E:/ZoteroLib/lib/zotero.sqlite"
 zotero_storage = "E:/ZoteroLib/lib/storage"
-data_dir = "data"
+data_dir = "data/dsocr_20261226"
 
 [server]
 host = "127.0.0.1"
@@ -46,8 +46,8 @@ batch_size = 32
 image_policy = {}
 # Phase 1: concurrent embedding workers per profile + HTTP-attempt pacing
 # (retries included). Scope is one document-profile pass, not global.
-embed_workers = 16
-rate_limit = { requests_per_second = 38 }
+embed_workers = 12
+rate_limit = { requests_per_second = 26 }
 
 [[embedding_profiles]]
 name = "qwen3vl_cloud_2560_multimodal"
@@ -61,5 +61,5 @@ default_for_text = false
 default_for_multimodal = true
 batch_size = 32
 image_policy = {}
-embed_workers = 16
-rate_limit = { requests_per_second = 38 }
+embed_workers = 12
+rate_limit = { requests_per_second = 26 }

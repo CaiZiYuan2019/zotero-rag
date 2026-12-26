@@ -171,6 +171,22 @@ def test_status_failure_does_not_read_or_write_library(library, problem, expecte
             run.assert_not_called()
 
 
+def test_preflight_reads_only_committed_changes_in_live_wal(library):
+    paths, ledger, pdfs, _ = library
+    ledger.upsert_attachments([attachment(pdfs[PDF])])
+    live = client(snapshot())
+    with closing(sqlite3.connect(paths.zotero_db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO deletedItems VALUES(2)")
+        assert check_parent(paths, PARENT, client=live)["ready_for_plan"] == [PDF]
+        writer.commit()
+        assert check_parent(paths, PARENT, client=live)["ready_for_plan"] == []
+        writer.execute("DELETE FROM deletedItems")
+        writer.commit()
+        assert check_parent(paths, PARENT, client=live)["ready_for_plan"] == [PDF]
+
+
 def test_lag_only_dual_and_manual_conflict_never_select_a_reading_copy(library):
     paths, ledger, pdfs, config = library
     live = snapshot()
@@ -225,6 +241,27 @@ def test_bilingual_role_protects_neutral_path_without_key(library):
         with pytest.raises(ValueError, match="bilingual"):
             manager.submit_only(ExtractionRequest(path, attachment_key=key))
     assert not ledger.list_extract_jobs()
+
+
+@pytest.mark.parametrize("payload", [{"scope": [PDF]}, {"scope": []}, {"manual_checked_batch": True}])
+def test_resume_never_expands_batch_scope_to_entire_library(library, payload):
+    paths, ledger, pdfs, _ = library
+    ledger.upsert_attachments(map(attachment, pdfs.values()))
+    job_id = ledger.create_job("ingest", payload)
+    ledger.set_job_status(job_id, "completed_with_errors")
+    previous = ledger.get_job(job_id)
+    manager = Mock()
+    with patch("zoterorag.pipeline.ingest.create_ingest_plan") as plan:
+        for execute in (False, True):
+            with pytest.raises(ValueError, match="scoped batch"):
+                resume_ingest_job(
+                    ledger, job_id, paths=paths, execute=execute, extract_manager=manager,
+                    extract_cache_dir=paths.extract_cache_dir, normalized_dir=paths.normalized_dir,
+                    vector_store_dir=paths.vector_store_dir,
+                )
+        plan.assert_not_called()
+    assert ledger.get_job(job_id) == previous
+    assert not manager.mock_calls and not ledger.list_extract_jobs()
 
 
 def test_only_checked_ingest_requires_desktop_on_resume(library):

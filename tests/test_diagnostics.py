@@ -12,6 +12,31 @@ from zoterorag.runtime import initialize_runtime
 
 
 class RuntimeDiagnosticsTests(unittest.TestCase):
+    def test_nested_data_dir_keeps_project_env_and_reports_lancedb_directory(self) -> None:
+        with workspace_tmpdir("diagnostics-nested-") as root:
+            make_config(root)
+            folder = root / "config"
+            folder.mkdir()
+            config_path = folder / "config.toml"
+            raw = (root / "config.toml").read_text(encoding="utf-8")
+            raw = raw.replace((root / "data").as_posix(), "data/version2")
+            config_path.write_text(raw, encoding="utf-8")
+            config, ledger = initialize_runtime(config_path)
+            try:
+                self.assertEqual(config.paths.data_dir, (root / "data" / "version2").resolve())
+                path = config.paths.vector_store_dir / "stub_text"
+                path.mkdir(exist_ok=True)
+                ledger.register_vector_index(
+                    profile_name="stub_text", backend="lancedb", path=path,
+                    document_count=0, chunk_count=0, active=True, active_version="",
+                )
+                checks = run_runtime_diagnostics(config, ledger)["checks"]
+                self.assertEqual(str((root / ".env").resolve()), checks["providers"]["env_path"])
+                self.assertTrue(checks["providers"]["ok"])
+                self.assertTrue(checks["vectors"]["indexes"][0]["path_exists"])
+            finally:
+                ledger.close()
+
     def test_diagnostics_reports_local_readiness_without_refreshing_shadow(self) -> None:
         with workspace_tmpdir("diagnostics-") as tmpdir:
             config_path = tmpdir / "config.toml"

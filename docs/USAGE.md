@@ -69,8 +69,8 @@ pip install -e ".[api,providers,pdf]"
 # 开发环境（测试、lint）
 pip install -e ".[api,providers,pdf,dev]"
 
-# LanceDB 可选后端
-pip install lancedb
+# 当前配置的 LanceDB 后端使用 PyArrow 和 NumPy
+pip install -e ".[lancedb]"
 ```
 
 ### 1.3 初始化
@@ -80,9 +80,9 @@ pip install lancedb
 zoterorag init-state
 ```
 
-初始化后 `data/` 目录结构：
+以下用 `<data_dir>` 表示当前配置 `[paths].data_dir` 指定的目录。切换新库时保留原目录和原配置，先用 `--config` 验收新库，确认 `vectors list` 中的目录和文档数无误后再切换。长期运行的 MCP 与 HTTP 服务在启动时读取配置，切换后需要重启相关服务。
 ```
-data/
+<data_dir>/
   state/state.sqlite          # 唯一任务账本
   shadow/zotero.sqlite        # Zotero 影子副本
   extract_cache/              # OCR 解析缓存
@@ -170,7 +170,8 @@ query_role_mode = "instruction"
 document_role_mode = "plain"
 instruction_template = ""
 image_policy = {}
-rate_limit = {}
+embed_workers = 12
+rate_limit = { requests_per_second = 26 }
 
 [[embedding_profiles]]
 name = "qwen3vl_cloud_2560_multimodal"
@@ -187,8 +188,11 @@ query_role_mode = "instruction"
 document_role_mode = "plain"
 instruction_template = ""
 image_policy = {}
-rate_limit = {}
+embed_workers = 12
+rate_limit = { requests_per_second = 26 }
 ```
+
+项目对每个百炼客户端实例分别限制每秒 HTTP 尝试次数，重试也计入。并发线程可以同时等待返回，启动和空闲后只允许一个请求立即发出。12 个线程、每秒 26 次是本地跑批的起点。并行启动多个进程或多个实例时速率会叠加。若出现 429，先按服务分别记录并发数、请求数、返回状态和用量，再调低速率或并发。单凭 429 无法判断具体触发了哪种额度。改变这两项不会使已有向量失效。
 
 ### 2.2 API 密钥文件 (`.env`)
 
@@ -354,14 +358,21 @@ zoterorag review list
 # 解释某条附件的分类理由（含策略说明和建议操作）
 zoterorag review explain --attachment-key <KEY>
 
-# 手动纳入/排除
+# 按意图二选一
 zoterorag review include --attachment-key <KEY> --reason "已核对确为原件"
-zoterorag review exclude --attachment-key <KEY> --reason "确认是低质量机翻PDF"
+zoterorag review exclude --attachment-key <KEY> --reason "仅留在 Zotero 本地，不入正文库"
+
+# 规则在下次扫描时应用。影子库已与 Zotero 一致时可复用
+zoterorag scan --no-refresh-shadow
+zoterorag review explain --attachment-key <KEY>
+zoterorag ocr-plan --zotero-key <KEY>
 
 # 角色独立于审核。先确认原件，再按需配对同版同页的双语件
 zoterorag reading role --attachment-key <PDF_KEY> --role original
 zoterorag reading role --attachment-key <DUAL_KEY> --role bilingual --original-attachment-key <PDF_KEY>
 ```
+
+若新增或替换过附件，先用完整的 `zoterorag scan` 获取最新元数据。检查排除结果时使用 PDF 附件键，确认 `classification` 为 `excluded_manual`，单附件 OCR 计划为 0 页。审核按附件键保存，新附件键需要单独审核。排除规则控制后续正文入库，不会删除 Zotero 原件，也不会清理历史正文、向量或备份。
 
 #### 步骤 3：制定建库计划
 
@@ -463,7 +474,7 @@ zoterorag jobs show <JOB_ID>
 - `zoterorag ingest resume <JOB_ID> --execute`：在原 job 上接管并真正执行，checkpoint 会跳过已完成的文档。可从 planned / paused / interrupted / failed / completed_with_errors / blocked 状态恢复；已 completed / cancelled 的 job 请改用 `ingest start`。
 - 重新 `zoterorag ingest start --execute`：创建一个新 job，但已写入 checkpoint 的文档不会重复处理，也不会重复调用已完成的 API。
 
-**注意：** ingest/reembed 的执行入口共用一把 runner 文件锁（`data/state/ingest_runner.lock`）：锁被持有说明有活进程在跑，新任务会被拒绝；锁空闲时残留的 `created`/`running` job 会被自动标记为 `interrupted`（死进程残留），因此崩溃后直接重新 start 或 resume --execute 都是安全的。
+ingest 和 reembed 共用 `<data_dir>/state/ingest_runner.lock`。锁被占用时新任务会被拒绝。锁空闲时，旧的 `created` 或 `running` 任务会被标为 `interrupted`。网络中断时远端可能仍在处理，先核实本地响应、请求记录和实际计费，再决定是否恢复执行。
 
 **各阶段恢复策略：**
 
@@ -484,6 +495,13 @@ zoterorag jobs show <JOB_ID>
 **表格验收**　将原 PDF 中带合并单元格的表与 `document.md`、`chunks.jsonl` 对照。DeepSeek 转换时把跨行标签带到每个数据行，跨列单元格保留空位。切块后检查续块的表头、组名、数值与页码。异常或冲突的合并标记保留原 HTML，需核对原页。已有 Markdown 不会随代码更新自动变化。原始响应完整时可以[离线重放](ZOTERO_READING_RECORDS.md#72-缓存可以先离线验证)，重放目录不会自动替换账本或向量。
 
 **Embedding 去重**　标准流程按文档和模型配置核对批次及当前索引。已完成且匹配时返回 `reused_existing=true`。正文改动后，即使块数相同也应核对富布局批次，可能需要重新调用该文档的嵌入服务。
+
+#### 复核已付费的异常页
+
+1. 用 `ocr-plan --details` 只读核对 PDF 摘要、页数、分片与可重放缓存。若 `rejected_caches` 非空，先检查对应请求和响应。估算中的未命中页数可能包含已经付费的异常响应。
+2. 遇到 `length`、明显漏识别、非法布局框或残留标记，保留原响应。任务进入 `failed_manual_review`，本地格式错误不会触发密钥冷却。按报错的物理页核对原件，尤其注意扫描图片页、横跨多行的表格和只有页眉的页面。
+3. 已复核的整件缓存可以附带 `page_review.json`。重放核验清单中的文件摘要、来源 PDF、原请求和响应、页索引、修订正文和所用补页。使用账本估算时还要求任务记录中的摘要吻合。原始结束状态保留。缺失或不一致的复核材料不能绕过截断检查。当前支持读取已有复核记录，补页与人工校阅需单独进行。
+4. 替换了 PDF 时以新附件键和内容摘要重新预检。先确认原件完整、版本正确，再按单篇受检流程决定是否发给外部 OCR 和嵌入服务。旧文件的 OCR 不能复用到版本不同的新文件。
 
 ### 4.5 从已有解析结果重建向量库
 
@@ -1006,20 +1024,13 @@ zoterorag doctor --verify-vectors
 zoterorag doctor --self-test-vector-store
 ```
 
-诊断项：
-- state.sqlite 可读写
-- Zotero 源路径存在
-- 影子库可读
-- 向量索引注册状态
-- 外部 API 连通性
-- Provider 配置完整性
+`doctor` 检查账本和 WAL 模式、Zotero 源路径、已有影子库、向量索引注册信息、访问策略以及项目根目录的 `.env`。LanceDB 以目录为单位，SQLite 以文件为单位。用 `--verify-vectors` 核对索引实际内容。诊断不会访问云端，也不会探测 Zotero 桌面 API。实时连接另用 `reading status` 检查。
 
 ### 9.3 Provider 检查
 
 ```bash
 zoterorag providers status
-# 输出 MinerU key 数量、冷却状态
-# 输出 Qwen embedding 是否已配置
+# 输出 DeepSeek 和 Qwen 的配置状态以及 MinerU 密钥数量等信息
 ```
 
 ---
@@ -1044,12 +1055,14 @@ zoterorag review list
 
 # 5. 处理关键审核项
 zoterorag review explain --attachment-key <KEY>
-zoterorag review include --attachment-key <KEY> --reason "唯一版本"
-zoterorag review exclude --attachment-key <KEY> --reason "低质量机翻"
+zoterorag review include --attachment-key <ORIGINAL_KEY> --reason "唯一版本"
+zoterorag review exclude --attachment-key <EXCLUDED_KEY> --reason "仅供本地阅读"
+zoterorag scan --no-refresh-shadow
+zoterorag review explain --attachment-key <EXCLUDED_KEY>
 
 # 6. 预览计划
 zoterorag ingest start --mode incremental
-# 输出：260篇 extract pending
+# 核对实际附件范围、数量和下一阶段
 
 # 7. 执行建库（调用外部API，可能需要数小时）
 zoterorag ingest start --mode incremental --execute
@@ -1099,11 +1112,19 @@ zoterorag reading annotate --parent-key <PARENT_KEY> --attachment-key <PDF_KEY> 
 #### 更新正文和索引
 
 ```bash
-zoterorag scan                         # 检测新增/变更
-# 若只需刷新作者/集合/标签等到 state（不重建向量）
+# 仅刷新元数据时，执行这一行即可
 zoterorag resync-metadata --rebuild-fts
-zoterorag ingest start --mode incremental --execute
+
+# 新原件走单篇受检流程
+zoterorag scan
+zoterorag reading check --parent-key <PARENT_KEY>
+zoterorag ocr-plan --zotero-key <PDF_KEY> --details
+zoterorag ingest start --zotero-key <PDF_KEY> --checked-parent <PARENT_KEY>
+# 核对唯一原件、摘要和费用，沿用计划返回的任务 ID
+zoterorag ingest resume <JOB_ID> --execute
 ```
+
+独立清单运行的历史批次带有 `scope` 或 `manual_checked_batch`。通用 `ingest resume` 无法还原清单范围，会在生成计划前停止。需要补件时，为目标原件重新生成单篇受检计划。
 
 ### 10.3 切换 Embedding 模型
 
@@ -1187,16 +1208,18 @@ shadow DB ──→ scan/classify ──→ attachments (state DB)
 
 | 后端 | 文件 | 适用场景 |
 |------|------|---------|
-| `lancedb` | `data/vector_store/<profile>/` (目录) | **默认**，生产环境，需 `pip install lancedb` |
-| `sqlite-local` | `data/vector_store/<profile>/vectors.sqlite` | 零依赖，适合测试/中小型库 |
+| `lancedb` | `<data_dir>/vector_store/<profile>/` | 默认配置，需安装 `.[lancedb]` |
+| `sqlite-local` | `<data_dir>/vector_store/<profile>/vectors.sqlite` | 适合测试和小库 |
 
-通过 `open_vector_store(path, backend="sqlite-local"|"lancedb")` 工厂函数统一创建；未指定时默认为 `lancedb`。
+新建的 LanceDB 表将向量存成固定长度的 float64 列。查询使用分批精确余弦计算，按文档限制、去重和结果数量筛选前保留全部候选。旧 `vector_json` 表仍可读写，在发布新版本时转换保留的向量，转换本身无需调用嵌入服务。旧程序无法读取新列，回退程序时一并使用原库和原配置。
 
 ## 检索副本与本地只读工具
 
 全文、文本向量和图像向量检索默认排除账本中已删除或已确认为双语的附件，按提取时的完整 PDF SHA-256 选择命中副本。全文检索先按文档和分块类型筛选，再选择副本和截取结果。优先选择 `included_auto`，再按最高命中分和附件键排序。同一副本的不同分块仍可分别命中。`metadata.duplicate_sources` 列出其他规范化副本及状态，可能包含已删除的历史来源。摘要缺失时保留命中并标注 `metadata.dedup_warning`。使用 `--include-duplicate-sources` 可分别返回有效副本，API 和 MCP 对应 `include_duplicate_sources=true`。元数据和集合查询保留独立书目记录。
 
-旧库需要执行一次完整的 zoterorag resync-metadata 才能同步父条目和附件的回收站状态。有限扫描不标记缺失项。已有台账遇到空扫描会停止同步，需核实数据源。无需重做 OCR 或向量索引。
+Zotero 中合并条目或替换附件后，执行一次完整的 `zoterorag resync-metadata` 同步父项和附件的回收站状态。有限扫描不标记缺失项。已有账本遇到空扫描会停止同步。影子库和单篇受检预检会读取已提交的 WAL（预写日志），遇到桌面端独占时在临时目录验证主库与日志的一致性。这个过程不复制 PDF，也不会清空 Zotero 回收站。若仍显示 `waiting_for_sqlite`，等本地写入稳定后重试。
+
+合并时分别核对条目、附件和阅读记录。相同 PDF 可能挂在不同条目下，同一 DOI 也可能有多个不同版本。保留有独立批注或实际内容不同的版本，先迁移需要保留的子项、集合、标签，再移入回收站。合并后用 `reading refresh --all` 同步笔记和批注，核对原附件链接。若已有快照中的父项或附件消失，刷新可能拒绝更新并保留原记录。先核对回收站、替代关系、笔记键和批注归属，保留合并前备份。不要清空快照或直接修改 Zotero 的 SQLite。元数据刷新会隐藏已删除的附件，磁盘上的历史向量可以保留到下次维护。
 
 以下命令以 UTF-8 JSON 输出，默认限制 20 行，最多 200 行、64 KiB。命令可从项目根目录运行，跨目录时在子命令前传 --config 指定配置。独立入口可将 zoterorag 换成 python -m zoterorag.inspect_tools 或安装后的 zoterorag-inspect。
 

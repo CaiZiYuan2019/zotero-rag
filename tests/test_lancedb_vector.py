@@ -164,7 +164,7 @@ class LanceDBVectorStoreBehaviorTests(unittest.TestCase):
         ):
             store = LanceDBVectorStore(self.vector_dir, profile_name="p1", dimension=3)
             with self.assertRaises(RuntimeError):
-                store._ensure_table("vectors_v1", [])
+                store._ensure_table("vectors_v1")
 
     def test_counts_raises_on_severe_error(self) -> None:
         self.mock_db.open_table.side_effect = RuntimeError("permission denied")
@@ -627,3 +627,53 @@ class LanceDBWriteLockTests(LanceDBStagedDedupeTests):
             # A clean retry after the failure must proceed normally.
             copied, indexed, _ = store.stage_and_publish([], index_version="v2")
             self.assertEqual((2, 0), (copied, indexed))
+
+
+class LanceDBRoundTripTests(unittest.TestCase):
+    def test_exact_ranking_and_carry_forward_from_legacy(self) -> None:
+        try:
+            import lancedb  # noqa: F401
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("optional LanceDB dependencies are not installed")
+        from zoterorag.index.lancedb_vector import _vector_batches
+        from zoterorag.index.verification import _verify_lancedb_store
+
+        with workspace_tmpdir("lance-roundtrip-") as tmpdir:
+            path = tmpdir / "vectors"
+            store = LanceDBVectorStore(path, "p", 3)
+            self.addCleanup(clear_lancedb_cache)
+            schema = pa.schema([(key, pa.string()) for key in (
+                "record_id", "profile_name", "document_id", "chunk_id", "modality",
+                "index_version", "vector_json", "text", "metadata_json",
+            )])
+            store._db.create_table("vectors_legacy", schema=schema)
+            exact = [1.1234567890123456, 0.0, 0.0]
+            row = VectorRecord("r", "a", "c", exact, "first", metadata={"page": 1})
+            store.upsert([row, VectorRecord("bad", "b", "x", [0., 1., 0.], "drop")])
+            self.assertEqual(store.search(exact)[0]["text"], "first")
+            others = [VectorRecord(str(i), "d", str(i), [0., 0., 0.], "zero", "image")
+                      for i in range(1025)]
+            copied, added, counts = store.stage_and_publish(
+                others, index_version="two", exclude_document_ids=["b"]
+            )
+            self.assertEqual((1, 1025, {"documents": 2, "chunks": 1026}), (copied, added, counts))
+            self.assertEqual(store.document_counts("d", modality="image")["chunks"], 1025)
+            self.assertEqual(store.document_metadata_values("a", "page"), {1})
+            self.assertEqual(store.stage_and_publish([], index_version="three")[0], 1026)
+            result = store.search(exact, top_k=None)
+            self.assertEqual(len(result), 1026)
+            self.assertEqual(result[0]["record_id"], "three:r")
+            self.assertAlmostEqual(result[0]["score"], 1.)
+            self.assertEqual(result[-1]["score"], 0.)
+            self.assertEqual(store.search([0., 0., 0.], modality="text")[0]["score"], 0.)
+            table = store._db.open_table("vectors_three")
+            vectors = [matrix[i].tolist() for rows, matrix in _vector_batches(table, 3)
+                       for i, item in enumerate(rows) if item["document_id"] == "a"]
+            self.assertEqual(vectors, [exact])
+            store.upsert([row], index_version="three")
+            self.assertEqual(_verify_lancedb_store(
+                path=path, profile_name="p", expected_dimension=3, active_version="three",
+                registered_documents=2, registered_chunks=1026,
+            ), (2, 1026, 0, []))
+            store.close()

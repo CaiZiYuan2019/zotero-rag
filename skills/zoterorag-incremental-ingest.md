@@ -16,9 +16,25 @@
 1. 工作目录为 ZoteroRAG 项目根目录（如 `E:/ZoteroRAG`）。
 2. `.conda` 环境可用（`.conda/python.exe`）。
 3. 按配置文件的 `extract.provider` 准备 OCR 密钥。默认 `deepseek` 使用 `.env` 中单个 `DEEPSEEK_KEY`，选择 `mineru` 时使用 `MINERU_KEY`（可多把，逗号分隔）。向量化使用 `BAILIAN_KEY`。
-4. 执行前确认没有其他 ingest/reembed 在跑（runner 锁 `data/state/ingest_runner.lock` 不应存在）。
+4. 用 `status` 或 `jobs list` 查看正在运行的任务。执行器会尝试持有 `<data_dir>/state/ingest_runner.lock`。锁文件可能在释放后保留，不要凭文件存在判断任务状态或删除锁文件。
 
-## 标准流程
+## 日常单篇受检入库
+
+打开 Zotero 并允许本机 API 通信。先核对父项、原件和文件摘要，确认是用户指定的原版。双语件仅供阅读，笔记或批注变化只需要手动刷新阅读记录。
+
+~~~bash
+.conda/python.exe -m zoterorag reading status
+.conda/python.exe -m zoterorag scan
+.conda/python.exe -m zoterorag reading check --parent-key <PARENT_KEY>
+.conda/python.exe -m zoterorag ocr-plan --zotero-key <PDF_KEY> --details
+.conda/python.exe -m zoterorag ingest start --zotero-key <PDF_KEY> --checked-parent <PARENT_KEY>
+~~~
+
+遇到 `waiting_for_sqlite` 时稍后再检查。用 `review exclude` 排除的附件要在扫描后核对 `excluded_manual`。核对计划只有目标 PDF，按用户授权范围用 `ingest resume <JOB_ID> --execute` 执行，使用该计划返回的 ID。桌面端需保持可用。另起 `ingest start --execute` 会创建新任务，省略附件范围可能处理整库。
+
+## 已审核的离线批次流程
+
+仅在本次授权覆盖增量计划列出的原件时使用。这里的命令不访问桌面 API，默认项目配置下执行阶段会调用云端 OCR 和嵌入服务。
 
 ### 步骤 0：环境与 key 检查
 
@@ -80,7 +96,7 @@ print(json.dumps(d['plan']['summary'], indent=2, ensure_ascii=False))
 
 ### 步骤 4：挂进度监视器
 
-先从计划或 `jobs list` 拿到 `job_id`，再启动监视器（后台运行）：
+用 `jobs list` 查找实际执行中的任务 ID。单篇 `resume` 沿用原 ID，分两次 `start` 则监视第二次执行的 ID。
 
 ```bash
 .conda/python.exe skills/zoterorag-incremental-ingest/monitor_ingest.py \
@@ -91,14 +107,14 @@ print(json.dumps(d['plan']['summary'], indent=2, ensure_ascii=False))
 
 | 参数 | 说明 |
 |---|---|
-| `<job_id>` | 必填，`ingest start --execute` 创建/返回的 job id |
+| `<job_id>` | 必填，实际执行任务的 ID |
 | `[attachment_key ...]` | 可选，只跟踪这些附件的 extract 状态；省略则只跟踪 job 状态 |
 
 **环境变量**
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `ZOTERORAG_STATE_DB` | `file:data/state/state.sqlite?mode=ro` | 状态库（只读打开） |
+| `ZOTERORAG_STATE_DB` | 从 `ZOTERORAG_CONFIG` 或项目 `config/config.toml` 读取 | 状态库（只读打开） |
 | `ZOTERORAG_MONITOR_POLL_SECONDS` | `180` | 轮询间隔（秒） |
 
 **输出格式**
@@ -146,10 +162,10 @@ print('executed', len(d['executed']), 'skipped', len(d['skipped']),
 | 不 scan 就出计划 | 计划只是上次 scan 的快照；必须先 `scan` |
 | `planned` job 累积 | 每次 dry-run 都建一条 job，空计划需手动 cancel |
 | 重复附件共享 extract job | 见上文「已知盲区」 |
-| 已删除文献的产物不清理 | Zotero 删除后 `scan` 只标记 `deleted`，chunks/normalized/向量仍在且仍可检索，详见 `docs/DATA_HYGIENE_ISSUES_20260909.md` |
+| 已删除文献的产物仍在 | 完整扫描会标记 `deleted`。默认正文检索隐藏这些记录，磁盘产物可能保留至单独清理 |
 | 僵死 `running` job 不回收 | 中断残留的 `running` extract job 绕过 `job_max_lifetime_seconds`，同样见上述文档 |
 | 监视器脚本语法 | 脚本内避免 f-string 嵌套同类引号（Python 3.11 会报 `f-string: unmatched '('`），统一用 `%` 格式化 |
-| 中断后 | 直接重新 `ingest start --execute` 即可，checkpoint 会跳过已完成文档；锁空闲时残留的 `created`/`running` job 会被自动标为 `interrupted` |
+| 中断后 | 普通任务先 `ingest resume <JOB_ID>` 核对范围，再用同一 ID 执行。使用独立附件清单的历史任务不能通过通用 resume 恢复 |
 
 ## 相关文档
 

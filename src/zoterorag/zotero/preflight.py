@@ -11,6 +11,7 @@ from ..config import PathsConfig
 from ..pdf_pages import get_pdf_page_count
 from .local_api import LocalZotero, Snapshot, item_key
 from .roles import INCLUDED, file_digest, looks_bilingual, pdf_block_reason
+from .shadow import zotero_read_source
 
 
 def _read_rows(
@@ -50,20 +51,16 @@ def check_parent(
     snapshot = (client or LocalZotero()).snapshot(item_key(parent_key))
     if snapshot.key != parent_key:
         raise ValueError("Parent key mismatch")
-    # Match the normal scan's immutable first choice. Never open a Zotero
-    # database for write or try to flush its WAL to make an item appear.
-    source = _read_rows(
-        paths.zotero_db,
-        """
+    # Use the same committed view as the scanner, including an active WAL.
+    source_sql = """
         SELECT a.key AS attachment_key, ia.path AS relative_path
         FROM itemAttachments ia JOIN items a ON a.itemID=ia.itemID
         JOIN items p ON p.itemID=ia.parentItemID JOIN libraries l ON l.libraryID=p.libraryID
         WHERE p.key=? AND l.type='user' AND ia.contentType='application/pdf'
         AND NOT EXISTS (SELECT 1 FROM deletedItems d WHERE d.itemID IN (a.itemID,p.itemID))
-        """,
-        parent_key,
-        immutable=True,
-    )
+        """
+    with zotero_read_source(paths.zotero_db, timeout_seconds=2) as (path, immutable):
+        source = _read_rows(path, source_sql, parent_key, immutable=immutable)
     # SELECT * deliberately supports pre-migration ledgers. Only facts below
     # are returned. Do not initialize the runtime or register any index here.
     scanned = _read_rows(

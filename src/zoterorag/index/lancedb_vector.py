@@ -91,16 +91,9 @@ class LanceDBVectorStore:
         self, records: Iterable[VectorRecord], *, index_version: str = "legacy"
     ) -> int:
         with self._write_guard():
-            # Materialize first: the rows listcomp and the dimension check
-            # below both iterate, which would silently skip the check for
-            # one-shot iterators.
             records = list(records)
             table_name = _table_name(index_version)
-            rows = [
-                _record_to_row(record, index_version, self.profile_name)
-                for record in records
-            ]
-            if not rows:
+            if not records:
                 return 0
             for record in records:
                 if len(record.vector) != self.dimension:
@@ -108,7 +101,12 @@ class LanceDBVectorStore:
                         f"record {record.record_id} has dimension {len(record.vector)}, "
                         f"expected {self.dimension}"
                     )
-            table = self._ensure_table(table_name, rows)
+            table = self._ensure_table(table_name)
+            typed = _has_vector_column(table)
+            rows = [
+                _record_to_row(record, index_version, self.profile_name, typed=typed)
+                for record in records
+            ]
             # L8: create the meta table up front on every write path. A missing
             # vector_meta alongside versioned tables then unambiguously means
             # external deletion/corruption (see ``active_version``), never a
@@ -119,7 +117,7 @@ class LanceDBVectorStore:
             # the same version table.
             record_ids = [r["record_id"] for r in rows]
             self._delete_records(table, record_ids)
-            table.add(rows)
+            _add_rows(table, rows)
             self._table_cache[table_name] = table
             return len(rows)
 
@@ -175,32 +173,32 @@ class LanceDBVectorStore:
                     return 0
                 raise
             excluded = set(exclude_document_ids)
-            all_rows = active_table.to_arrow().to_pylist()
-            rows_to_copy = [
-                _record_to_row(
-                    VectorRecord(
-                        record_id=_strip_version_prefix(
-                            str(row.get("record_id", "")), active_version
-                        ),
-                        document_id=str(row.get("document_id", "")),
-                        chunk_id=str(row.get("chunk_id", "")),
-                        vector=_parse_vector_json(row.get("vector_json", "[]")),
-                        text=str(row.get("text", "")),
-                        modality=str(row.get("modality", "text")),
-                        metadata=_parse_metadata_json(row.get("metadata_json", "{}")),
-                    ),
-                    index_version,
-                    self.profile_name,
-                )
-                for row in all_rows
-                if row.get("document_id") not in excluded
-            ]
-            if not rows_to_copy:
-                return 0
-            table = self._ensure_table(_table_name(index_version), rows_to_copy)
-            table.add(rows_to_copy)
-            self._table_cache[_table_name(index_version)] = table
-            return len(rows_to_copy)
+            copied = 0
+            table = None
+            for rows, matrix in _vector_batches(active_table, self.dimension):
+                retained = []
+                for i, row in enumerate(rows):
+                    if row.get("document_id") in excluded:
+                        continue
+                    if table is None:
+                        table = self._ensure_table(staged_table_name)
+                        typed = _has_vector_column(table)
+                    vector = matrix[i] if matrix is not None else _parse_vector_json(row.pop("vector_json", None))
+                    if len(vector) != self.dimension:
+                        raise ValueError(f"invalid vector dimension for {row['record_id']}")
+                    rid = _strip_version_prefix(row["record_id"], active_version)
+                    row["record_id"] = rid if index_version == "legacy" else f"{index_version}:{rid}"
+                    row["profile_name"] = self.profile_name
+                    row["index_version"] = index_version
+                    if typed:
+                        row["vector_f64"] = vector
+                    else:
+                        row["vector_json"] = json.dumps(list(vector))
+                    retained.append(row)
+                if retained:
+                    _add_rows(table, retained)
+                    copied += len(retained)
+            return copied
 
     def publish_version(self, index_version: str) -> None:
         """Atomically switch to a completed version.
@@ -377,18 +375,12 @@ class LanceDBVectorStore:
                 return []
             raise
 
-        # LanceDB native vector search when a vector column is configured.
-        # We fall back to brute-force cosine similarity for portability.
-        all_rows = table.to_arrow().to_pylist()
-
+        # Ranking is exact. Downstream deduplication and document filters may
+        # need every score, so do not truncate candidates within a batch.
         scored = []
-        for row in all_rows:
-            vector = _parse_vector_json(row.get("vector_json", "[]"))
-            if not vector:
-                continue
+        for row, score in _score_rows(table, query_vector):
             if modality is not None and row.get("modality") != modality:
                 continue
-            score = cosine_similarity(query_vector, vector)
             scored.append(
                 {
                     "record_id": row.get("record_id", ""),
@@ -407,7 +399,7 @@ class LanceDBVectorStore:
         version = index_version or self.active_version()
         try:
             table = self._db.open_table(_table_name(version))
-            rows = table.to_arrow().to_pylist()
+            rows = _project(table, ["document_id"])
         except Exception as exc:
             # Broad because LanceDB raises varying exception types for missing tables.
             if _is_table_missing(exc):
@@ -431,7 +423,7 @@ class LanceDBVectorStore:
         version = index_version or self.active_version()
         try:
             table = self._db.open_table(_table_name(version))
-            rows = table.to_arrow().to_pylist()
+            rows = _project(table, ["document_id", "modality"])
         except Exception as exc:
             # Broad because LanceDB raises varying exception types for missing tables.
             if _is_table_missing(exc):
@@ -462,7 +454,7 @@ class LanceDBVectorStore:
         version = index_version or self.active_version()
         try:
             table = self._db.open_table(_table_name(version))
-            rows = table.to_arrow().to_pylist()
+            rows = _project(table, ["document_id", "modality", "metadata_json"])
         except Exception as exc:
             # Broad because LanceDB raises varying exception types for missing tables.
             if _is_table_missing(exc):
@@ -488,7 +480,7 @@ class LanceDBVectorStore:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _ensure_table(self, table_name: str, sample_rows: list[dict[str, Any]]) -> Any:
+    def _ensure_table(self, table_name: str) -> Any:
         if table_name in self._table_cache:
             return self._table_cache[table_name]
         try:
@@ -507,7 +499,7 @@ class LanceDBVectorStore:
                     pa.field("chunk_id", pa.string()),
                     pa.field("modality", pa.string()),
                     pa.field("index_version", pa.string()),
-                    pa.field("vector_json", pa.string()),
+                    pa.field("vector_f64", pa.list_(pa.float64(), self.dimension)),
                     pa.field("text", pa.string()),
                     pa.field("metadata_json", pa.string()),
                 ]
@@ -609,8 +601,68 @@ def _all_table_names(db: Any) -> list[str]:
     return names
 
 
+def _has_vector_column(table: Any) -> bool:
+    return "vector_f64" in getattr(getattr(table, "schema", None), "names", ())
+
+
+def _add_rows(table: Any, rows: list[dict[str, Any]]) -> None:
+    if _has_vector_column(table):
+        import pyarrow as pa
+
+        # Supply an explicit Arrow type to preserve provider doubles, even
+        # when LanceDB would infer a float32 vector from Python values.
+        table.add(pa.Table.from_pylist(rows, schema=table.schema))
+    else:
+        table.add(rows)
+
+
+def _project(table: Any, columns: list[str]) -> list[dict[str, Any]]:
+    if not isinstance(getattr(getattr(table, "schema", None), "names", None), list):
+        return table.to_arrow().to_pylist()
+    return table.search().select(columns).limit(None).to_arrow().to_pylist()
+
+
+def _vector_batches(table: Any, dimension: int):
+    """Yield metadata and a zero-copy matrix, or legacy JSON rows and None."""
+    if not isinstance(getattr(getattr(table, "schema", None), "names", None), list):
+        yield table.to_arrow().to_pylist(), None
+        return
+    typed = _has_vector_column(table)
+    for batch in table.search().limit(None).to_batches(batch_size=1024):
+        if not typed:
+            yield batch.to_pylist(), None
+            continue
+        import pyarrow as pa
+
+        column = batch.column("vector_f64")
+        if column.type != pa.list_(pa.float64(), dimension) or column.null_count:
+            raise ValueError(f"expected non-null float64 vectors of dimension {dimension}")
+        values = column.flatten()  # Includes only the current batch's slice.
+        if values.null_count:
+            raise ValueError("null component in vector_f64")
+        matrix = values.to_numpy(zero_copy_only=True).reshape(batch.num_rows, dimension)
+        metadata = batch.select([name for name in batch.schema.names if name != "vector_f64"])
+        yield metadata.to_pylist(), matrix
+
+
+def _score_rows(table: Any, query: list[float]):
+    for rows, matrix in _vector_batches(table, len(query)):
+        if matrix is None:
+            for row in rows:
+                vector = _parse_vector_json(row.get("vector_json"))
+                if vector:
+                    yield row, cosine_similarity(query, vector)
+            continue
+        import numpy as np
+
+        dots = np.einsum("ij,j->i", matrix, query)
+        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix)) * np.linalg.norm(query)
+        scores = np.divide(dots, norms, where=norms != 0, out=np.zeros_like(dots))
+        yield from zip(rows, scores.tolist(), strict=True)
+
+
 def _record_to_row(
-    record: VectorRecord, index_version: str, profile_name: str
+    record: VectorRecord, index_version: str, profile_name: str, *, typed: bool
 ) -> dict[str, Any]:
     stored_record_id = (
         record.record_id
@@ -624,7 +676,7 @@ def _record_to_row(
         "chunk_id": record.chunk_id,
         "modality": record.modality,
         "index_version": index_version,
-        "vector_json": json.dumps(record.vector),
+        **({"vector_f64": record.vector} if typed else {"vector_json": json.dumps(record.vector)}),
         "text": record.text,
         "metadata_json": json.dumps(
             record.metadata or {}, ensure_ascii=False, sort_keys=True
