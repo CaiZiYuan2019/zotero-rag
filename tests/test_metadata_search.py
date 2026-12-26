@@ -132,6 +132,21 @@ def _biblio_attachment(**overrides: object) -> dict[str, object]:
 
 
 class MetadataSearchFilterTests(unittest.TestCase):
+    def test_metadata_filters_and_exclusions_precede_the_result_limit(self) -> None:
+        ledger = StateLedger(":memory:")
+        self.addCleanup(ledger.close)
+        ledger.upsert_attachments([
+            _biblio_attachment(attachment_key=f"BIB{i}", title="alpha gamma") for i in range(25)
+        ] + [_biblio_attachment(attachment_key="LAST", title="alpha", authors=["Unique Author"])])
+        for term in ("alpha", "lpha"):
+            for sort_by in ("score", "bm25"):
+                matched = metadata_search(ledger, term, authors=["Unique Author"], sort_by=sort_by, limit=1)
+                self.assertEqual(["LAST"], [r["chunk_id"] for r in matched])
+                hits = metadata_search(ledger, f"{term} beta -gamma", match_mode="any", sort_by=sort_by)
+                self.assertEqual(["LAST"], [r["chunk_id"] for r in hits])
+        self.assertEqual([], metadata_search(ledger, "gamma -alpha"))
+        self.assertEqual([], metadata_search(ledger, "collection_name"))
+
     def _ledger(self, root):
         ledger = StateLedger(root / "state.sqlite")
         ledger.upsert_attachments(

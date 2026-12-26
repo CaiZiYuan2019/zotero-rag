@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -14,6 +15,14 @@ from urllib.parse import urlencode
 
 class SnapshotError(ValueError):
     """The source cannot safely replace a previous reading snapshot."""
+
+
+class LocalAPIError(SnapshotError):
+    """A failed desktop request, distinct from a valid empty snapshot."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
 
 
 def item_key(value: str) -> str:
@@ -40,24 +49,87 @@ class Snapshot:
 class LocalZotero:
     """Fixed loopback, GET only. HTTPConnection never follows redirects or proxies."""
 
-    def _get(self, path: str) -> tuple[dict[str, str], Any]:
-        conn = http.client.HTTPConnection("127.0.0.1", 23119, timeout=10)
+    def _get(self, path: str, *, probe: bool = False) -> tuple[dict[str, str], Any]:
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", 23119, timeout=2 if probe else 10
+        )
         try:
             conn.request(
                 "GET", "/api/users/0/" + path, headers={"Zotero-API-Version": "3"}
             )
             response = conn.getresponse()
-            if response.status != 200:
-                raise SnapshotError(
-                    f"Zotero Local API returned HTTP {response.status}. Check the parent and API access."
+            if response.status in (401, 403) or (probe and response.status == 404):
+                raise LocalAPIError(
+                    "api_unavailable",
+                    f"Zotero Local API returned HTTP {response.status}. Check Settings > Advanced > "
+                    "Allow other applications on this computer to communicate with Zotero.",
                 )
-            return {k.lower(): v for k, v in response.getheaders()}, json.load(response)
-        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
-            raise SnapshotError(
-                "Cannot read Zotero Desktop on 127.0.0.1:23119. Check Local API access."
+            if response.status != 200:
+                raise LocalAPIError(
+                    "http_error",
+                    f"Zotero Local API returned HTTP {response.status}. Check the parent and API access.",
+                )
+            headers = {k.lower(): v for k, v in response.getheaders()}
+            return headers, None if probe else json.load(response)
+        except ConnectionRefusedError as exc:
+            raise LocalAPIError(
+                "connection_refused",
+                "No listener on 127.0.0.1:23119. Start Zotero Desktop and check Local API access.",
+            ) from exc
+        except TimeoutError as exc:
+            raise LocalAPIError(
+                "timeout",
+                "Zotero Desktop did not respond in time. Wait and check reading status.",
+            ) from exc
+        except (
+            OSError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            UnicodeError,
+        ) as exc:
+            raise LocalAPIError(
+                "invalid_response",
+                "Cannot read the Local API on 127.0.0.1:23119. Check Zotero Desktop.",
             ) from exc
         finally:
             conn.close()
+
+    def status(
+        self, *, check_write: Callable[[str], None] | None = None
+    ) -> dict[str, Any]:
+        """Probe personal-library access without opening a ledger or parsing item data."""
+        result = {"ok": False, "read_ready": False, "write_ready": None}
+        try:
+            headers, _ = self._get("items?limit=1&format=keys", probe=True)
+        except LocalAPIError as exc:
+            return {**result, "status": exc.code, "error": str(exc)}
+        server_id = headers.get("zotero-server-id")
+        if (
+            not server_id
+            or headers.get("zotero-api-version") != "3"
+            or not headers.get("total-results", "").isdecimal()
+            or not headers.get("last-modified-version", "").isdecimal()
+        ):
+            return {
+                **result,
+                "status": "incompatible_api",
+                "error": "Cannot verify the personal-library API v3 and Zotero server identity.",
+            }
+        result.update(
+            read_ready=True, version=headers.get("x-zotero-version"), api_version=3
+        )
+        if check_write is not None:
+            try:
+                check_write(server_id)
+            except (OSError, ValueError) as exc:
+                return {
+                    **result,
+                    "status": "write_unavailable",
+                    "write_ready": False,
+                    "error": str(exc),
+                }
+            result["write_ready"] = True
+        return {**result, "ok": True, "status": "ready"}
 
     def snapshot(self, parent_key: str) -> Snapshot:
         parent_key = item_key(parent_key)

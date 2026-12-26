@@ -12,7 +12,7 @@ import uuid
 
 from ..db import StateLedger
 from ..db.state import utc_now
-from ..zotero.roles import require_body_source
+from ..zotero.roles import file_digest, require_body_source
 from .base import ExtractorProvider, StubExtractorProvider
 from .cache import (
     canonical_selected_pages,
@@ -21,7 +21,7 @@ from .cache import (
     sha256_file,
     stable_options_hash,
 )
-from .deepseek import DeepSeekIncompleteResult, DeepSeekOCRError
+from .deepseek import DeepSeekIncompleteResult, DeepSeekOCRError, DeepSeekOCRProvider
 from .mineru import MinerUAPIError, PollTimeoutError
 from .recovery import classify_extract_job
 from .key_pool import ApiKeyRef, ExtractorKeyPool
@@ -373,6 +373,8 @@ class ExtractionManager:
         """
         input_file = Path(request.input_file)
         require_body_source(self.ledger, request.attachment_key, path=input_file)
+        if request.pdf_sha256 and file_digest(input_file) != request.pdf_sha256:
+            raise ValueError("Source PDF changed since extraction planning")
         # Single source of truth for the cache-key derivation lives in
         # extraction_cache_context(); the ingest split path uses the same
         # helper to map segments back to their persisted jobs (H3).
@@ -714,6 +716,10 @@ class ExtractionManager:
         if self.provider.name == "deepseek":
             # DeepSeek sends the actual PDF in download(), including on resume.
             require_body_source(self.ledger, job.get("attachment_key"), path=source_pdf)
+            if isinstance(self.provider, DeepSeekOCRProvider):
+                expected_id = f"deepseek:{job['pdf_sha256']}:{job['options_hash']}:{job.get('selected_pages') or ''}"
+                if external_job_id != expected_id:
+                    raise ValueError("DeepSeek OCR job does not match the planned PDF or page range")
         options = payload.get("options") or {}
         api_key = self._acquire_key_with_wait(prefer_alias=self._job_key_alias(job))
         if api_key is None and self.key_pool.has_keys():
@@ -860,6 +866,8 @@ class ExtractionManager:
             require_body_source(self.ledger, job.get("attachment_key"), path=input_file)
             if not input_file.is_file():
                 raise FileNotFoundError(f"extract input file no longer exists: {input_file}")
+            if self.provider.name in {"deepseek", "mineru"} and file_digest(input_file) != job["pdf_sha256"]:
+                raise ValueError("Source PDF changed since the original submission")
             options = dict(payload.get("options") or {})
             provider_options = dict(options)
             provider_options.setdefault("page_ranges", job.get("selected_pages") or "")

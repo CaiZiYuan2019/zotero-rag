@@ -272,6 +272,38 @@ class ApiProfileResolutionTests(unittest.TestCase):
                     self.assertEqual(200, client.post(path, json=payload).status_code)
                     self.assertEqual(env_path, call.call_args.kwargs["embedding_env_path"])
 
+    def test_job_options_reject_truthy_strings_before_any_execution(self) -> None:
+        with workspace_tmpdir("api-job-flags-") as root:
+            client = self._client(create_app(self._create_config(root)))
+            (root / ".env").touch()
+            with (patch("zoterorag.api.app.start_ingest_job", return_value={}) as ingest,
+                  patch("zoterorag.api.app.start_reembed_job", return_value={}) as reembed,
+                  patch("zoterorag.api.app.resume_ingest_job", return_value={}) as resume,
+                  patch("zoterorag.api.app._build_extract_manager") as manager):
+                for path, flags in (
+                    ("/ingest/start", ("execute", "include_multimodal")),
+                    ("/reembed/from-normalized", ("execute", "force", "allow_stub_provider")),
+                    ("/ingest/resume", ("execute",)),
+                ):
+                    for flag in flags:
+                        for value in ("false", "true", 1, None):
+                            with self.subTest(path=path, flag=flag, value=value):
+                                payload = {"profile_name": "test_text", "job_id": "job", flag: value}
+                                self.assertEqual(400, client.post(path, json=payload).status_code)
+                for name in ("zotero_key", "checked_parent"):
+                    for value in (None, " ", []):
+                        response = client.post("/ingest/start", json={"execute": True, name: value})
+                        self.assertEqual(400, response.status_code)
+                response = client.post("/ingest/resume", json={"job_id": "job", "execute": True})
+                self.assertEqual(400, response.status_code)
+                for call in (ingest, reembed, resume, manager):
+                    call.assert_not_called()
+                payload = {"zotero_key": "PAPER001", "checked_parent": "PARENT01", "execute": False}
+                self.assertEqual(200, client.post("/ingest/start", json=payload).status_code)
+                self.assertFalse(ingest.call_args.kwargs["execute"])
+                self.assertEqual("PARENT01", ingest.call_args.kwargs["checked_parent"])
+                manager.assert_not_called()
+
     def test_search_text_default_profile_resolves(self) -> None:
         with workspace_tmpdir("api-profile-") as tmpdir:
             app = create_app(self._create_config(tmpdir))

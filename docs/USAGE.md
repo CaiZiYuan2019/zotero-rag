@@ -21,8 +21,39 @@
 ### 1.1 系统要求
 
 - Python >= 3.11
-- Zotero Desktop 本地安装。扫描只读 SQLite，个人库阅读功能已在 Zotero 10.0.8 的 Local API 上验证。详见[接入、阅读与迁移方案](ZOTERO_READING_RECORDS.md)。
+- 已有的 RAG 库可以在 Zotero Desktop 关闭时使用。首次扫描需要可读的 Zotero 数据目录。实时读写个人库才需要启动桌面端。详见[接入、阅读与迁移方案](ZOTERO_READING_RECORDS.md)。
 - Conda 环境（推荐，项目默认使用 `.conda`）
+
+#### 哪些操作要开着 Zotero
+
+| 操作 | 需要 Zotero 运行吗 | 数据来源和注意事项 |
+|---|---|---|
+| `status`、`doctor`、启动 RAG 的 MCP 或 HTTP 服务、元数据和集合查询、全文检索、向量检索、读取文档 | 否 | 使用 RAG 账本、正文和索引。云端查询向量仍需要网络和相应密钥 |
+| 默认检索的 `reading_hints`、`reading search`、`reading get`、`POST /search/reading-records` | 否 | 取上次手动刷新的本地快照。未刷新时没有提示，不能据此断言 Zotero 中没有批注 |
+| `shadow-copy`、`scan`、审核、`reading role`、`ocr-plan`、原有不带 `--checked-parent` 的入库及其恢复 | 否 | 按操作读取本机 SQLite、账本或 PDF。OCR 和嵌入仍可能调用外部服务 |
+| `reading check`、`reading refresh`、`reading note` 和 `reading annotate` 的预演、MCP 实时检查和写入预演 | 是 | 读取本机个人库 Local API。预演不会新增记录 |
+| `ingest start --checked-parent ...` 和这类任务的 `ingest resume` | 是 | 建计划和每次恢复时都实时复查父子关系及 PDF 摘要，未加 `--execute` 的恢复也会复查 |
+| `reading note` 或 `reading annotate` 加 `--execute` | 是 | 另需本机授权的 `zotero-mcp` 和 `zotero-cli`。保持运行直至写后回读完成 |
+
+#### 只检查桌面端和授权
+
+需要实时操作时，在 Zotero 的「设置 → 高级」启用“允许此计算机上的其他应用程序与 Zotero 通信”，并保持桌面端运行。这里只访问 `127.0.0.1:23119`，无需向局域网或公网开放端口。无需为原来的 RAG 检索开启此选项。
+
+```bash
+zoterorag reading status
+zoterorag reading status --check-write
+```
+
+第一条只检查个人库 API 的响应头，显示版本及 `read_ready`。默认的 `write_ready: null` 表示未检查。第二条还会核对本地 CLI 和当前服务的既有授权。它不会申请授权或试写。两条命令均可在建库前使用，不打开 RAG 账本，也不会启动 Zotero。请求的检查全部通过时退出码为 0，失败时为 1。
+
+| `status` | 下一步 |
+|---|---|
+| `ready` | 可以继续所检查的操作。单篇入库还要用 `reading check` 核对目标附件 |
+| `connection_refused`、`timeout` | 检查桌面端是否已打开、启动完成并允许本机通信。无法连接本身不能证明客户端已退出 |
+| `api_unavailable`、`incompatible_api`、`http_error`、`invalid_response` | 检查本地 API 设置、端口和 Zotero 版本。阅读功能需要可确认服务器身份的 API v3 |
+| `write_unavailable` | 读取可用。检查 `zotero-mcp authorize-local --status`、本机 CLI 及当前个人库的本地写授权 |
+
+断连时实时操作会报错，已有快照保留。写后回读失败返回 `unverified`，先去 Zotero 核实，避免重复创建。不要为绕过断连而去掉受检计划的父键。实时检查通过后仍可能遇到 `waiting_for_sqlite`，说明新附件尚未在扫描源中可见，稍后手动重查。
 
 ### 1.2 安装
 
@@ -226,7 +257,9 @@ zoterorag --config path/to/config.toml <command>
 | `progress` | 详细建库进度 | 无 |
 | `shadow-copy` | 创建 Zotero 影子副本 | 无 |
 | `scan` | 影子复制 + 扫描分类 | 无 |
-| `reading check/refresh/role/search/get` | 实时对照、刷新阅读快照、确认 PDF 角色或查询 | 本地 |
+| `reading status [--check-write]` | 只检查桌面端连通性和可选的既有本地写授权 | 本机 Local API |
+| `reading check/refresh` | 实时对照或手动刷新阅读快照 | 本机 Local API |
+| `reading role/search/get` | 确认本机 PDF 角色或查询已有阅读快照 | 无 |
 | `reading note/annotate` | 新增计划，显式 `--execute` 时调用本机 Zotero CLI 并回读 | 本地 |
 | `ocr-plan` | 只读估算页数、请求、费用与可重放缓存 | 无 |
 | `providers status` | 检查外部 API 配置 | 无 |
@@ -337,7 +370,7 @@ zoterorag reading check --parent-key <PARENT_KEY>
 zoterorag ocr-plan --zotero-key <PDF_KEY> --details
 zoterorag ingest start --zotero-key <PDF_KEY> --checked-parent <PARENT_KEY>
 
-# 批量增量模式
+# 以下为原有离线计划方式，均不访问 Zotero Local API
 zoterorag ingest start --mode incremental
 
 # 全量计划仍可能复用已有缓存，独立重建见阅读与迁移方案
@@ -373,6 +406,10 @@ zoterorag ingest start --text-only
 
 #### 步骤 4：执行建库
 
+单篇受检入库先核对步骤 3 输出的 `job.job_id`、唯一 PDF、页数、摘要和费用。使用同一个任务 ID 执行 `zoterorag ingest resume <JOB_ID> --execute`，恢复时桌面端需可用。若旧 Markdown 缺少提取任务、摘要不匹配，或已合并分片无法证明覆盖完整原文，受检增量计划会停止。先核对原始文件和提取记录，再决定是否重新规划。
+
+下列命令沿用已有账本和文件直接执行，适用于已审核的离线工作流。它们不会复用上一步的受检任务。
+
 ```bash
 # 完整流水线：按配置执行 OCR → Markdown/图片标准化 → Qwen 向量化
 zoterorag ingest start --mode incremental --execute
@@ -394,16 +431,11 @@ zoterorag ingest start --zotero-key <KEY> --execute
 # 重新扫描 Zotero（检测新增/修改/删除的附件）
 zoterorag scan
 
-# 增量建库（只处理 scan_status=new/changed 的文档）
+# 按账本检查可复用的提取、标准化和嵌入阶段，执行缺失的工作
 zoterorag ingest start --mode incremental --execute
 ```
 
-**增量指纹**（任一变化触发重新处理）：
-```
-attachment_key + relative_path + file_size + file_mtime
-+ file_sha256 + parent_metadata_hash + extractor_profile_hash
-+ chunker_profile_hash + embedding_profile
-```
+增量计划可以复用已有正文。扫描到文件变化并不保证自动重做 OCR。换版或替换原件时先用受检单篇流程核对摘要和缓存来源。仅增加笔记、标注或双语阅读件时，可以单独刷新阅读快照。
 
 ### 4.4 断点续跑
 
@@ -565,7 +597,7 @@ zoterorag search-metadata "" --author Nakajima --date-from 1971 --date-to 1971
 | `--sort-order` | `asc` / `desc` |
 | `--match-mode` | `all`（默认 AND）/ `any`（OR） |
 
-**注意：** 方法学词汇（如戊二醛）常不在标题/摘要中，元数据可能 0 命中，应改用全文检索；极短词（如 `GA`）易命中 GABA 等噪声，且可能落到 LIKE 回退导致 `bm25` 分数为 0——此时用 `sort-by score` 或改用完整词 `glutaraldehyde`。
+方法学词汇（如戊二醛）常不在标题或摘要中，元数据无命中时可改用全文检索。极短词（如 `GA`）容易命中 GABA 等无关词。元数据子串回退时 `bm25` 分数为 0，可用 `--sort-by score` 或改用完整词 `glutaraldehyde`。
 
 ### 5.2 集合（文件夹）分区检索
 
@@ -587,10 +619,11 @@ zoterorag search-by-collection 26TP7I8G --limit 50
 
 ### 5.3 全文搜索（无需 embedding）
 
-在已标准化 chunk 上检索；支持与元数据相同的查询预处理（短语/前缀/OR）及 `sort-by bm25`。
+在已标准化的分块上检索。支持与元数据相同的短语、前缀和排除词，以及 `--sort-by bm25`。`--match-mode any` 时，排除词作用于所有备选词。例如以下查询保留含任一关键词且不含 survey 的分块。
 
 ```bash
 zoterorag search-fulltext "pollen tube guidance"
+zoterorag search-fulltext "attention memory -survey" --match-mode any
 zoterorag search-fulltext "LUREs" --chunk-type text
 zoterorag search-fulltext "figure 3" --chunk-type image
 
@@ -606,7 +639,7 @@ zoterorag search-fulltext "\"glutaraldehyde fixation\"" --match-mode all --sort-
 | `--sort-by` | `score`（默认）/ `bm25` |
 | `--match-mode` | `all` / `any` |
 
-FTS 无命中时会回退 LIKE（保持历史子串召回）；该回退路径无 BM25，会降级为自定义分。
+FTS 无命中时回退到字面子串匹配，仍应用文档、分块类型、必选词和排除词过滤。此时全文结果使用自定义分数。% 和 _ 按普通字符匹配。
 
 ### 5.4 向量搜索
 
@@ -728,8 +761,10 @@ zoterorag serve --check
 | POST | `/scan` | 有 | 影子复制 + 扫描分类 |
 | POST | `/ingest/start` | 有 | 创建/执行建库作业 |
 | POST | `/ingest/pause` | 有 | 暂停作业 |
-| POST | `/ingest/resume` | 有 | 恢复作业 |
+| POST | `/ingest/resume` | 有 | 仅重新规划，受检作业同时复查 Zotero。实际执行需 CLI `ingest resume <JOB_ID> --execute` |
 | POST | `/ingest/cancel` | 有 | 取消作业 |
+
+入库与向量重建请求中的 `execute`、`include_multimodal`、`force`、`allow_stub_provider` 使用 JSON 布尔值 `true` 或 `false`。传入字符串 `"false"`、数字或 `null` 会返回 HTTP 400。按需传入非空的 `zotero_key` 和 `checked_parent`，无需指定范围时省略字段。`/ingest/resume` 拒绝 `execute: true`。
 
 #### 审核
 
@@ -867,7 +902,7 @@ curl -X POST http://127.0.0.1:8765/ingest/start \
 | `zotero_rag_search_reading_records` | 显式查子笔记与 PDF 批注，按 `record_key` 展开 | 无图片 |
 | `zotero_rag_plan_reading_record` | 预演带 `[AI]` 前缀的新增记录 | 无图片 |
 | `zotero_rag_inspect_state` / `zotero_rag_inspect_json` | 固定视图或传入数据的检查 | N/A |
-| `zotero_rag_status` | 运行时状态和进度 | N/A |
+| `zotero_rag_status` | 默认只查 RAG。传 `{"check_zotero": true}` 时附带 `zotero.read_ready` 和诊断信息，连接失败仍保留 RAG 状态 | N/A |
 | `zotero_rag_list_models` | 列出 embedding 模型 | N/A |
 | `zotero_rag_metadata_search` | 元数据搜索（作者/年份/集合/BM25 等） | 强制无图片 |
 | `zotero_rag_list_collections` | 列出 Zotero 集合（可选树） | N/A |
@@ -1017,8 +1052,9 @@ zoterorag ingest start --mode incremental --execute
 zoterorag progress
 zoterorag status
 
-# 9. 中断后恢复
+# 9. 中断后先重新规划，核对后再执行
 zoterorag ingest resume <JOB_ID>
+zoterorag ingest resume <JOB_ID> --execute
 
 # 10. 校验
 zoterorag vectors verify --profile qwen3vl_cloud_2560_text
@@ -1029,6 +1065,32 @@ zoterorag backup create --mode full --out data/backups/
 ```
 
 ### 10.2 日常增量更新
+
+#### 只更新笔记和文内批注
+
+打开 Zotero 后，先检查连接，再选一篇刷新。CLI 的 `<PARENT_KEY>` 是书目父键，`<PDF_KEY>` 是实际阅读的附件键。可对双语 PDF 执行同样的阅读操作，它不会进入正文 OCR。`reading refresh --all` 可手动补录个人库的历史记录。
+
+```bash
+zoterorag reading status
+zoterorag reading refresh --parent-key <PARENT_KEY>
+
+# 以下查询可在关闭 Zotero 后继续使用
+zoterorag reading search --parent-key <PARENT_KEY>
+zoterorag reading search --kind annotation --attachment-key <PDF_KEY> --page 4
+zoterorag reading get --record-key <RECORD_KEY>
+```
+
+需要 Agent 记录时，默认新建简短的 `[AI]` 子笔记。下列命令只预演，确认后给相应的 `note` 或 `annotate` 命令加 `--execute` 才会提交一次。
+
+```bash
+zoterorag reading status --check-write
+zoterorag reading note --parent-key <PARENT_KEY> --text "第 4 页的定义需要和表 2 对照。"
+zoterorag reading annotate --parent-key <PARENT_KEY> --attachment-key <PDF_KEY> --page 4 --selection "Unique passage" --text "核对这里的定义。"
+```
+
+使用从 1 开始的物理页。只有页码、选文重复或定位不明确时只返回建议。明确位置的便签和区域批注支持 `--note X Y` 或 `--rect X Y W H`，坐标按显示页左上角起算并归一化到 0～1。回读时核对原件、页码和位置，账本只保留页级定位。`check_existing` 表示已有相似记录，`unverified` 表示写后无法确认，均需先核对 Zotero。
+
+#### 更新正文和索引
 
 ```bash
 zoterorag scan                         # 检测新增/变更
@@ -1126,7 +1188,7 @@ shadow DB ──→ scan/classify ──→ attachments (state DB)
 
 ## 检索副本与本地只读工具
 
-全文、文本向量和图像向量检索默认排除台账中已删除的附件，按提取时的完整 PDF SHA-256 选择命中副本。优先选择 included_auto，再按最高命中分和附件键排序。同一副本的不同分块仍可分别命中。metadata.duplicate_sources 列出其他规范化副本及状态，可能包含已删除的历史来源。摘要缺失时保留命中并标注 metadata.dedup_warning。使用 --include-duplicate-sources 可分别返回有效副本，API 和 MCP 对应 include_duplicate_sources=true。元数据和集合查询保留独立书目记录。
+全文、文本向量和图像向量检索默认排除账本中已删除或已确认为双语的附件，按提取时的完整 PDF SHA-256 选择命中副本。全文检索先按文档和分块类型筛选，再选择副本和截取结果。优先选择 `included_auto`，再按最高命中分和附件键排序。同一副本的不同分块仍可分别命中。`metadata.duplicate_sources` 列出其他规范化副本及状态，可能包含已删除的历史来源。摘要缺失时保留命中并标注 `metadata.dedup_warning`。使用 `--include-duplicate-sources` 可分别返回有效副本，API 和 MCP 对应 `include_duplicate_sources=true`。元数据和集合查询保留独立书目记录。
 
 旧库需要执行一次完整的 zoterorag resync-metadata 才能同步父条目和附件的回收站状态。有限扫描不标记缺失项。已有台账遇到空扫描会停止同步，需核实数据源。无需重做 OCR 或向量索引。
 

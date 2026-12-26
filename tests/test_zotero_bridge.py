@@ -14,8 +14,10 @@ from tests.test_reading_records import DUAL, PARENT, PDF, annotation, client, sn
 from zoterorag.config import load_config
 from zoterorag.db import StateLedger
 from zoterorag.extractors.manager import ExtractionManager, ExtractionRequest
+from zoterorag.normalize.markdown import normalize_markdown_document
 from zoterorag.pipeline.ingest import (
     _execute_extract_stage,
+    _execute_normalize_stage,
     create_ingest_plan,
     resume_ingest_job,
     start_ingest_job,
@@ -81,6 +83,81 @@ def library(tmp_path):
         yield paths, ledger, pdfs, config
 
 
+def test_status_probes_headers_without_config_or_ledger(tmp_path):
+    args = ["--config", str(tmp_path / "missing.toml"), "reading", "status"]
+    with (
+        patch("zoterorag.zotero.local_api.http.client.HTTPConnection") as conn,
+        patch.object(agent, "_program", return_value="zotero-cli"),
+        patch.object(agent, "_local_env") as auth,
+    ):
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        response.getheaders.return_value = [
+            ("X-Zotero-Version", "10.0.11"),
+            ("Zotero-Server-ID", "private-id"),
+            ("Zotero-API-Version", "3"),
+            ("Total-Results", "0"),
+            ("Last-Modified-Version", "0"),
+        ]
+        code, result = run_main(args)
+        assert code == 0 and result["read_ready"] and result["write_ready"] is None
+        assert "private-id" not in json.dumps(result)
+        assert result["version"] == "10.0.11"
+        conn.assert_called_once_with("127.0.0.1", 23119, timeout=2)
+        response.read.assert_not_called()
+        auth.assert_not_called()
+        code, result = run_main([*args, "--check-write"])
+        assert code == 0 and result["write_ready"]
+        auth.assert_called_once_with("private-id")
+        auth.side_effect = ValueError("No local write authorization")
+        code, result = run_main([*args, "--check-write"])
+        assert code == 1 and result["read_ready"] and not result["write_ready"]
+        assert result["status"] == "write_unavailable"
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "problem, expected",
+    [
+        (ConnectionRefusedError(), "connection_refused"),
+        (TimeoutError(), "timeout"),
+        (403, "api_unavailable"),
+        (404, "api_unavailable"),
+        (302, "http_error"),
+        (200, "incompatible_api"),
+    ],
+)
+def test_status_failure_does_not_read_or_write_library(library, problem, expected):
+    _, ledger, _, config = library
+    refresh(ledger, PARENT, client=client(snapshot()))
+    prior = search_records(ledger)
+    args = ["--config", str(config), "reading"]
+    with (
+        patch("zoterorag.zotero.local_api.http.client.HTTPConnection") as conn,
+        patch.object(agent.subprocess, "run") as run,
+    ):
+        if isinstance(problem, int):
+            conn.return_value.getresponse.return_value.status = problem
+            conn.return_value.getresponse.return_value.getheaders.return_value = []
+        else:
+            conn.return_value.request.side_effect = problem
+        code, result = run_main([*args, "status", "--check-write"])
+        assert code == 1 and result["status"] == expected and not result["read_ready"]
+        run.assert_not_called()
+        conn.reset_mock()
+        code, result = run_main([*args, "search", "--parent-key", PARENT])
+        assert code == 0 and result["records"]
+        conn.assert_not_called()
+        if problem != 200:
+            code, _ = run_main([*args, "refresh", "--parent-key", PARENT])
+            assert code == 1 and search_records(ledger) == prior
+            with pytest.raises(ValueError):
+                agent.write_record(
+                    ledger, config.parent, PARENT, text="draft", execute=True
+                )
+            run.assert_not_called()
+
+
 def test_lag_only_dual_and_manual_conflict_never_select_a_reading_copy(library):
     paths, ledger, pdfs, config = library
     live = snapshot()
@@ -122,6 +199,53 @@ def test_lag_only_dual_and_manual_conflict_never_select_a_reading_copy(library):
     with pytest.raises(ValueError, match="bilingual"):
         manager.submit_only(ExtractionRequest(pdfs[DUAL], attachment_key=DUAL))
     assert not ledger.list_extract_jobs()
+
+
+def test_bilingual_role_protects_neutral_path_without_key(library):
+    paths, ledger, pdfs, _ = library
+    path = pdfs[DUAL].with_name("paper.pdf")
+    make_pdf(path)
+    ledger.upsert_attachments([attachment(path)])
+    set_pdf_role(ledger, DUAL, "bilingual")
+    manager = ExtractionManager(ledger=ledger, cache_dir=paths.extract_cache_dir)
+    for key in (None, "OTHER001", DUAL):
+        with pytest.raises(ValueError, match="bilingual"):
+            manager.submit_only(ExtractionRequest(path, attachment_key=key))
+    assert not ledger.list_extract_jobs()
+
+
+def test_only_checked_ingest_requires_desktop_on_resume(library):
+    paths, ledger, pdfs, _ = library
+    ledger.upsert_attachments([attachment(pdfs[PDF])])
+    with patch.object(LocalZotero, "snapshot", return_value=snapshot()):
+        checked = start_ingest_job(
+            ledger, zotero_key=PDF, checked_parent=PARENT, paths=paths
+        )
+    job_id = checked["job"]["job_id"]
+    with patch("zoterorag.zotero.local_api.http.client.HTTPConnection") as conn:
+        conn.return_value.request.side_effect = ConnectionRefusedError()
+        offline = start_ingest_job(ledger, zotero_key=PDF)
+        assert (
+            resume_ingest_job(ledger, offline["job"]["job_id"])["job"]["status"]
+            == "planned"
+        )
+        conn.assert_not_called()
+        with pytest.raises(ValueError, match="Start Zotero Desktop"):
+            resume_ingest_job(ledger, job_id, paths=paths)
+        manager = Mock()
+        with pytest.raises(ValueError, match="Start Zotero Desktop"):
+            resume_ingest_job(
+                ledger,
+                job_id,
+                paths=paths,
+                execute=True,
+                extract_manager=manager,
+                extract_cache_dir=paths.extract_cache_dir,
+                normalized_dir=paths.normalized_dir,
+                vector_store_dir=paths.vector_store_dir,
+            )
+        assert not manager.mock_calls and not ledger.list_extract_jobs()
+        assert ledger.get_job(job_id)["status"] == "planned"
 
 
 def test_checked_plan_only_resumes_identical_pdf(library):
@@ -203,6 +327,110 @@ def test_checked_plan_rejects_old_ocr_before_normalization(library, split):
             start_ingest_job(ledger, **options, mode="full")["job"]["status"]
             == "planned"
         )
+
+
+def cached_job(ledger, digest, label, pages="", key=PDF, directory=None):
+    return ledger.upsert_extract_job(
+        dict(
+            attachment_key=key,
+            pdf_sha256=digest,
+            selected_pages=pages,
+            cache_key=label,
+            provider="deepseek",
+            provider_version="v1",
+            options_hash="fixture",
+            state="downloaded",
+            local_stage="downloaded",
+            artifact_dir=directory,
+        )
+    )["job_id"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "manual",
+        "other_pdf",
+        "gap",
+        "overlap",
+        "tail",
+        "orphan",
+        "pending",
+        "partial",
+        "valid",
+    ],
+)
+def test_checked_artifact_requires_its_own_complete_lineage(library, case):
+    paths, ledger, pdfs, _ = library
+    ledger.upsert_attachments([attachment(pdfs[PDF])])
+    digest = agent.file_digest(pdfs[PDF])
+    # Even a valid, independent whole-document extraction cannot vouch for the
+    # Markdown that the incremental plan would actually vectorize.
+    whole = cached_job(ledger, digest, "unrelated")
+    first = cached_job(ledger, digest, "first", "1-2")
+    last = cached_job(
+        ledger,
+        "0" * 64 if case == "other_pdf" else digest,
+        "last",
+        {"gap": "4-4", "overlap": "2-4", "tail": "3-3"}.get(case, "3-4"),
+    )
+    md = paths.data_dir / "full.md"
+    md.write_text("Some existing text", encoding="utf-8")
+    if case in {"pending", "partial"}:
+        ledger.conn.execute(
+            "UPDATE extract_jobs SET state='submitted' WHERE job_id=?",
+            (whole if case == "pending" else last,),
+        )
+    result = normalize_markdown_document(
+        source_markdown=md,
+        output_root=paths.normalized_dir,
+        document_id=PDF,
+        attachment_key=PDF,
+        extract_job_id={"manual": None, "pending": whole}.get(case, first),
+        segment_job_ids=None
+        if case in {"manual", "orphan", "pending"}
+        else [first, last],
+    )
+    ledger.upsert_normalized_artifact(result.ledger_artifact())
+    options = dict(zotero_key=PDF, checked_parent=PARENT, paths=paths)
+    with patch.object(LocalZotero, "snapshot", return_value=snapshot()):
+        if case == "valid":
+            assert start_ingest_job(ledger, **options)["job"]["status"] == "planned"
+        else:
+            with pytest.raises(ValueError, match="cached OCR"):
+                start_ingest_job(ledger, **options)
+            assert not ledger.list_jobs()
+
+
+def test_checked_normalization_pins_shared_source_across_checkpoint_changes(library):
+    paths, ledger, pdfs, _ = library
+    ledger.upsert_attachments([attachment(pdfs[PDF])])
+    digest = agent.file_digest(pdfs[PDF])
+    md_dir = paths.data_dir / "shared"
+    md_dir.mkdir()
+    (md_dir / "full.md").write_text("Verified text", encoding="utf-8")
+    cached_job(ledger, digest, "same-key")
+    shared = cached_job(ledger, digest, "shared", key="OTHER001", directory=str(md_dir))
+    stale = cached_job(ledger, "0" * 64, "stale", key="OTHER002")
+    options = dict(zotero_key=PDF, checked_parent=PARENT, paths=paths)
+    with patch.object(LocalZotero, "snapshot", return_value=snapshot()):
+        ledger.checkpoint(PDF, "extract", "done", {"extract_job_id": stale})
+        with pytest.raises(ValueError, match="cached OCR"):
+            start_ingest_job(ledger, **options)
+        ledger.checkpoint(PDF, "extract", "done", {"extract_job_id": shared})
+        planned = start_ingest_job(ledger, **options)
+    document = planned["plan"]["documents"][0]
+    assert document["stages"][0]["job_id"] == shared
+    ledger.checkpoint(PDF, "extract", "done", {"extract_job_id": stale})
+    _execute_normalize_stage(
+        ledger=ledger,
+        job_id=planned["job"]["job_id"],
+        attachment_key=PDF,
+        document_id=PDF,
+        document=document,
+        normalized_dir=paths.normalized_dir,
+    )
+    assert ledger.get_normalized_artifact(PDF)["extract_job_id"] == shared
 
 
 def test_roles_persist_independently_pairing_rechecks_bounds_and_both_hashes(library):
@@ -350,6 +578,12 @@ def test_explicit_annotation_is_only_on_selected_pdf(library, mode, annotation_t
             **annotation("ADDED001", DUAL, 1, annotationComment="[AI] check"),
             "annotationType": annotation_type,
             "annotationText": mode.get("selection", ""),
+            "annotationPosition": {
+                "pageIndex": 1,
+                "rects": [[167.5, 325.8, 189.5, 347.8]]
+                if "note" in mode
+                else [[59.5, 336.8, 238, 673.6]],
+            },
         }
     )
     with (
@@ -440,6 +674,71 @@ def test_ambiguous_annotation_noop_and_misplaced_write_fails_verification(librar
         )
         assert result["status"] == "unverified" and send.call_count == 1
         assert not search_records(ledger)["records"]
+
+
+@pytest.mark.parametrize("mode", [{"note": [0.3, 0.6]}, {"rect": [0.1, 0.2, 0.3, 0.4]}])
+def test_same_page_wrong_position_never_confirms_or_retries(library, mode):
+    paths, ledger, _, _ = library
+    before, after = snapshot(), snapshot()
+    after.annotations.append(
+        {
+            **annotation("ADDED001", DUAL, 1, annotationComment="[AI] check"),
+            "annotationType": "image" if "rect" in mode else "note",
+            "annotationPosition": json.dumps(
+                {"pageIndex": 1, "rects": [[30, 30, 52, 52]]}
+            ),
+        }
+    )
+    with (
+        patch.object(agent, "_create") as send,
+        patch.object(agent, "_local_env", return_value={}),
+    ):
+        result = agent.write_record(
+            ledger,
+            paths.zotero_storage,
+            PARENT,
+            execute=True,
+            client=Mock(snapshot=Mock(side_effect=[before, after])),
+            text="check",
+            attachment_key=DUAL,
+            page=2,
+            **mode,
+        )
+    assert send.call_count == 1 and result["status"] == "unverified"
+    assert not search_records(ledger)["records"]
+
+
+def test_annotation_readback_respects_rotation_and_cropbox(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    path = tmp_path / "cropped.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        page.set_cropbox(fitz.Rect(100, 120, 500, 720))
+        page.set_rotation(90)
+        doc.save(path)
+    for args, box in (
+        ({"note": [0.3, 0.6]}, [329, 291, 351, 313]),
+        ({"rect": [0.1, 0.2, 0.3, 0.4]}, [180, 182, 340, 362]),
+    ):
+        plan = {"page": 1, "arguments": args}
+        obj = {"annotationPosition": {"pageIndex": 0, "rects": [box]}}
+        assert agent._verify_position(path, plan, obj)
+        obj["annotationPosition"]["nextPageRects"] = [box]
+        assert not agent._verify_position(path, plan, obj)
+
+
+def test_ambiguous_cli_normalization_never_selects_a_different_occurrence(library):
+    paths, _, pdfs, _ = library
+    make_pdf(pdfs[PDF], text="MiniMaxM4. Then MiniMax-M4.")
+    plan = agent.plan_write(
+        snapshot(),
+        paths.zotero_storage,
+        text="check",
+        attachment_key=PDF,
+        page=1,
+        selection="MiniMax-M4",
+    )
+    assert plan["status"] == "suggestion_only"
 
 
 @pytest.mark.parametrize("changes", [{"server": "other"}, {"version": 4}])

@@ -74,6 +74,14 @@ def _as_str_list(value: Any) -> list[str] | None:
     return [str(value)]
 
 
+def _job_flag(payload: dict[str, Any], name: str, default: bool = False) -> bool:
+    """Only an explicit JSON boolean can enable a potentially billable operation."""
+    value = payload.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a JSON boolean")
+    return value
+
+
 def _find_project_root(start: Path) -> Path:
     path = start.resolve()
     if path.is_file():
@@ -265,13 +273,16 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     def ingest_start(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
         try:
-            execute = bool(payload.get("execute", False))
+            execute = _job_flag(payload, "execute")
+            for name in ("checked_parent", "zotero_key"):
+                if name in payload and (not isinstance(payload[name], str) or not payload[name].strip()):
+                    raise ValueError(f"{name} must be a non-empty key when supplied")
             kwargs: dict[str, Any] = dict(
                 mode=str(payload.get("mode", "incremental")),  # type: ignore[arg-type]
                 zotero_key=payload.get("zotero_key"),
                 checked_parent=payload.get("checked_parent"),
                 paths=config.paths,
-                include_multimodal=bool(payload.get("include_multimodal", True)),
+                include_multimodal=_job_flag(payload, "include_multimodal", True),
                 execute=execute,
             )
             if execute:
@@ -315,6 +326,8 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     @app.post("/ingest/resume", dependencies=[Depends(require_access)])
     def ingest_resume(payload: dict[str, Any]) -> dict[str, Any]:
         try:
+            if _job_flag(payload, "execute"):
+                raise ValueError("HTTP resume only refreshes the plan. Use ingest resume --execute in the CLI.")
             return resume_ingest_job(
                 ledger,
                 str(payload["job_id"]),
@@ -677,7 +690,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                 vector_store_dir=config.paths.vector_store_dir,
                 profile_name=profile["name"],
                 document_id=payload.get("document_id"),
-                force=bool(payload.get("force", False)),
+                force=_job_flag(payload, "force"),
             )
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
@@ -688,8 +701,8 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     def reembed_from_normalized(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             profile = _resolve_profile(str(payload["profile_name"]), mode=None)
-            execute = bool(payload.get("execute", False))
-            allow_stub = payload.get("allow_stub_provider") is True
+            execute = _job_flag(payload, "execute")
+            allow_stub = _job_flag(payload, "allow_stub_provider")
             execution_options = {}
             if execute and not allow_stub and profile["provider"] != "stub":
                 execution_options["embedding_env_path"] = _resolve_env_path(str(payload.get("env", ".env")), project_root)
@@ -698,7 +711,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                 vector_store_dir=config.paths.vector_store_dir,
                 profile_name=profile["name"],
                 document_id=payload.get("document_id"),
-                force=bool(payload.get("force", False)),
+                force=_job_flag(payload, "force"),
                 execute=execute,
                 allow_stub_provider=allow_stub,
                 **execution_options,

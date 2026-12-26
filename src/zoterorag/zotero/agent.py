@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html import escape
+import json
 import math
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sqlite3
 import shutil
 import subprocess
 from typing import Any
+import unicodedata
 
 from filelock import FileLock
 
@@ -38,6 +40,14 @@ def _plain(value: str) -> str:
     return " ".join(value.split())
 
 
+def _selection_key(text: str) -> str:
+    # zotero-cli also matches across whitespace, dashes, ligatures and smart
+    # quotes. Treat these near-duplicates as ambiguous even for a literal hit.
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = text.translate(str.maketrans("‘’“”", "''\"\""))
+    return "".join(c for c in text if not c.isspace() and c not in "-‐‑‒–—−\u00ad")
+
+
 def _unique_selection(path: Path, page: int, selection: str) -> bool:
     import fitz
 
@@ -45,9 +55,16 @@ def _unique_selection(path: Path, page: int, selection: str) -> bool:
         target = doc[page - 1]
         words = _plain(target.get_text()).casefold()
         needle = _plain(selection).casefold()
-        return bool(
-            needle and words.count(needle) == 1 and target.search_for(selection)
+        if not needle or words.count(needle) != 1 or not target.search_for(selection):
+            return False
+        index = _selection_key(
+            target.get_text(
+                "text", flags=fitz.TEXTFLAGS_TEXT | fitz.TEXT_INHIBIT_SPACES
+            )
         )
+        key = _selection_key(selection)
+        start = index.find(key)
+        return bool(key and start >= 0 and index.find(key, start + 1) == -1)
 
 
 def _geometry(coords, size):
@@ -85,6 +102,52 @@ def _matching_keys(snapshot, plan):
             or _plain(r["quote"]) == _plain(plan["arguments"]["text"])
         )
     }
+
+
+def _verify_position(path: Path, plan, annotation) -> bool:
+    """Validate a create response in memory. Store only its physical page."""
+    import fitz
+
+    position = annotation.get("annotationPosition")
+    if isinstance(position, str):
+        position = json.loads(position)
+    if not isinstance(position, dict) or position.get("nextPageRects"):
+        return False
+    args = plan["arguments"]
+    if "text" in args:
+        return True  # Attachment, page and the unique literal quote were checked.
+    boxes = position.get("rects")
+    if not isinstance(boxes, list) or len(boxes) != 1:
+        return False
+    box = boxes[0]
+    if (
+        not isinstance(box, list)
+        or len(box) != 4
+        or not all(type(v) in (int, float) and math.isfinite(v) for v in box)
+    ):
+        return False
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return False
+    with PDF_LOCK, fitz.open(path) as doc:
+        page = doc[plan["page"] - 1]
+        # Zotero stores PDF user coordinates. CLI input uses the visible page
+        # after cropping and rotation. Restore crop offsets on rotated pages.
+        transform = page.transformation_matrix
+        if page.rotation:
+            transform = fitz.Matrix(
+                1, 0, 0, -1, -page.cropbox.x0, page.mediabox.y1 - page.cropbox.y0
+            )
+        shown = fitz.Rect(box) * transform * page.rotation_matrix
+        width, height = page.rect.width, page.rect.height
+        if "note" in args:
+            x, y = args["note"]
+            actual = ((shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2)
+            expected = (x * width, y * height)
+        else:
+            x, y, w, h = args["rect"]
+            actual = tuple(shown)
+            expected = (x * width, y * height, (x + w) * width, (y + h) * height)
+        return all(abs(a - b) <= 0.5 for a, b in zip(actual, expected, strict=True))
 
 
 def plan_write(
@@ -223,6 +286,15 @@ def _local_env(server_id: str):
     return env
 
 
+def check_local_write(server_id: str) -> None:
+    """Only inspect the installed CLI and current authorization. Never request access."""
+    _program("zotero-cli")
+    try:
+        _local_env(server_id)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Local write authorization check timed out") from exc
+
+
 def _create(plan, env):
     args = plan["arguments"]
     stdin = None
@@ -314,11 +386,20 @@ def write_record(
             ):
                 return result
             matches = _matching_keys(after, plan) - old_keys
-        except (ValueError, OSError):
+            if len(matches) != 1:
+                return result
+            key = matches.pop()
+            if plan["kind"] == "annotation":
+                path = local_pdf(storage, after.pdfs[plan["attachment_key"]])
+                annotation = next(obj for obj in after.annotations if obj["key"] == key)
+                if (
+                    path is None
+                    or file_digest(path) != plan["pdf_sha256"]
+                    or not _verify_position(path, plan, annotation)
+                ):
+                    return result
+        except (ValueError, OSError, RuntimeError, IndexError, KeyError, StopIteration):
             return result
-        if len(matches) != 1:
-            return result
-        key = matches.pop()
         result = {
             "parent_item_key": parent_key,
             "kind": plan["kind"],

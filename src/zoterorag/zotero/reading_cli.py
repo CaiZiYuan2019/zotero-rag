@@ -8,7 +8,7 @@ from contextlib import closing
 
 from ..config import load_config
 from ..db import StateLedger
-from .agent import plan_write, write_record
+from .agent import check_local_write, plan_write, write_record
 from .local_api import LocalZotero
 from .preflight import check_parent
 from .reading import KINDS, ORIGINS, refresh, refresh_all, search_records
@@ -21,6 +21,15 @@ def register(sub):
         help="Check a Zotero parent, manage PDF roles or read notes explicitly.",
     )
     commands = reading.add_subparsers(dest="reading_command", required=True)
+    status = commands.add_parser(
+        "status",
+        help="Probe the Zotero Desktop Local API without opening the RAG database.",
+    )
+    status.add_argument(
+        "--check-write",
+        action="store_true",
+        help="Also check existing local CLI authorization without writing.",
+    )
     check = commands.add_parser(
         "check",
         help="Compare Local API, SQLite and ledger without scanning or ingesting.",
@@ -104,6 +113,12 @@ def execute(args, emit):
     options = vars(args).copy()
     options.pop("command")
     command = options.pop("reading_command")
+    if command == "status":
+        result = LocalZotero().status(
+            check_write=check_local_write if args.check_write else None
+        )
+        emit(result)
+        return 0 if result["ok"] else 1
     try:
         paths = load_config(options.pop("config")).paths
         if command == "check":

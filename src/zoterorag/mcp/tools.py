@@ -61,7 +61,7 @@ def _search_vector(
     )
 
 
-def zotero_rag_status(context: McpToolContext) -> dict[str, Any]:
+def zotero_rag_status(context: McpToolContext, *, check_zotero: bool = False) -> dict[str, Any]:
     """Return a concise build status summary safe for an external MCP caller."""
 
     summary = context.ledger.status_summary()
@@ -76,6 +76,7 @@ def zotero_rag_status(context: McpToolContext) -> dict[str, Any]:
     mm_idx = indexes.get("qwen3vl_cloud_2560_multimodal", {})
 
     return {
+        **({"zotero": LocalZotero().status()} if check_zotero else {}),
         "library": {
             "total_attachments": sum(attachments.values()),
             "buildable": summarize_library(context.ledger.list_attachments(limit=None))["buildable_count"],

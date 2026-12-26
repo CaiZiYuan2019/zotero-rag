@@ -315,6 +315,37 @@ class DeepSeekProviderTests(unittest.TestCase):
             self.fetch(job)
         self.assertEqual(429, raised.exception.status_code)
 
+    def test_refuse_stale_pdf_and_inconsistent_job_before_network(self):
+        ledger = StateLedger(self.root / "state.sqlite")
+        self.addCleanup(ledger.close)
+        manager = ExtractionManager(ledger=ledger, provider=self.provider, cache_dir=self.cache)
+        with self.assertRaisesRegex(ValueError, "changed since extraction planning"):
+            manager.submit_only(ExtractionRequest(self.source, pdf_sha256="0" * 64))
+        self.assertFalse(ledger.list_extract_jobs())
+        job = manager.submit_only(ExtractionRequest(self.source, selected_pages="1-2")).job
+        ledger.conn.execute("UPDATE extract_jobs SET selected_pages='2-3' WHERE job_id=?", (job["job_id"],))
+        with self.assertRaisesRegex(ValueError, "does not match the planned PDF"):
+            manager.resume_extraction(job["job_id"])
+        self.client.post.assert_not_called()
+
+    def test_pending_cached_upload_revalidates_pdf_and_page_map(self):
+        job = self.job("1-2")
+        self.client.post.side_effect = TimeoutError("request timed out")
+        with self.assertRaises(TimeoutError):
+            self.fetch(job)
+        original = self.source.read_bytes()
+        self.source.write_bytes(original + b"\n%new edition")
+        with self.assertRaisesRegex(ValueError, "Source PDF changed"):
+            self.fetch(job)
+        self.source.write_bytes(original)
+        path = self.cache / "request.json"
+        request = json.loads(path.read_text(encoding="utf-8"))
+        request["selected_original_page_indices"] = [1, 2]
+        path.write_text(json.dumps(request), encoding="utf-8")
+        with self.assertRaisesRegex(DeepSeekOCRError, "page map"):
+            self.fetch(job)
+        self.client.post.assert_called_once()
+
     def test_transport_failure_propagates_and_can_retry(self):
         job = self.job("2")
         self.client.post.side_effect = TimeoutError("request timed out")

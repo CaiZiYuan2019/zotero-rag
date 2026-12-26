@@ -54,11 +54,12 @@ def create_ingest_plan(
 
     skipped: list[dict[str, Any]] = []
     attachments = select_candidate_attachments(ledger, zotero_key=zotero_key, skipped=skipped)
-    artifacts_by_attachment = {
-        artifact.get("attachment_key"): artifact
-        for artifact in ledger.list_normalized_artifacts(limit=None)
-        if artifact.get("attachment_key")
-    }
+    artifacts_by_attachment = {}
+    for artifact in ledger.list_normalized_artifacts(limit=None):
+        # The ledger returns newest first. Do not replace the current artifact
+        # with an older import of the same attachment under another document ID.
+        if artifact.get("attachment_key"):
+            artifacts_by_attachment.setdefault(artifact["attachment_key"], artifact)
     extract_jobs_by_attachment = group_extract_jobs_by_attachment(ledger)
     text_profile = default_profile(ledger, mode="text")
     multimodal_profile = default_profile(ledger, mode="multimodal") if include_multimodal else None
@@ -88,6 +89,55 @@ def create_ingest_plan(
     }
 
 
+def _verify_ocr_sources(
+    ledger: StateLedger, document: dict[str, Any], source_id: str | None,
+    segment_ids: list[str] | None, *, complete: bool = True,
+) -> None:
+    """Verify the actual lineage of a checked artifact, including every page range."""
+    digest = document["expected_pdf_sha256"]
+    error = "Cannot verify cached OCR against this PDF. Review before a full ingest."
+
+    def verified_source(key):
+        source = ledger.get_extract_job(job_id=key) if isinstance(key, str) else None
+        if not source or source.get("pdf_sha256") != digest:
+            raise ValueError(error)
+        if complete and source["state"] not in DONE_EXTRACT_STATES:
+            raise ValueError(error)
+        return source
+
+    if not segment_ids:
+        if verified_source(source_id).get("selected_pages"):
+            raise ValueError(error)
+        return
+    if not isinstance(segment_ids, list) or (complete and source_id != segment_ids[0]):
+        raise ValueError(error)
+    next_page = 1
+    for key in segment_ids:
+        source = verified_source(key)
+        if not complete:
+            # A blocked job can still be missing segments. The extraction stage
+            # restores the full page plan before merging it.
+            continue
+        try:
+            first, last = map(int, str(source.get("selected_pages")).split("-"))
+        except ValueError:
+            raise ValueError(error) from None
+        if first != next_page or last < first:
+            raise ValueError(error)
+        next_page = last + 1
+    if complete and next_page != document["pages"] + 1:
+        raise ValueError(error)
+
+
+def _verify_normalized_source(ledger: StateLedger, document: dict[str, Any]) -> None:
+    artifact = ledger.get_normalized_artifact(document["document_id"])
+    if not artifact or artifact.get("attachment_key") != document["attachment_key"]:
+        raise ValueError("Cannot verify cached OCR for this attachment")
+    _verify_ocr_sources(
+        ledger, document, artifact.get("extract_job_id"), artifact["payload"].get("segment_job_ids")
+    )
+
+
 def _check_target(ledger, plan, paths, parent_key, expected_sha256=None):
     """Pin a single reviewed attachment. Re-run the same checks on resume."""
     if paths is None or paths.state_db.resolve() != ledger.db_path.resolve() or not plan["zotero_key"]:
@@ -107,16 +157,13 @@ def _check_target(ledger, plan, paths, parent_key, expected_sha256=None):
         # Validate the actual source(s) selected for reuse, including every
         # segment. An unrelated historical job must not veto the new plan.
         extract = next(stage for stage in document["stages"] if stage["stage"] == "extract")
-        source_ids = set(extract.get("segment_job_ids") or [])
-        if extract.get("job_id"):
-            source_ids.add(extract["job_id"])
-        artifact = ledger.get_normalized_artifact(document["document_id"])
-        if artifact and artifact.get("extract_job_id"):
-            source_ids.add(artifact["extract_job_id"])
-        for source_id in source_ids:
-            old = ledger.get_extract_job(job_id=source_id)
-            if not old or old.get("pdf_sha256") != facts["sha256"]:
-                raise ValueError("Cannot verify cached OCR against this PDF. Review before a full ingest.")
+        if document["normalized"]:
+            _verify_normalized_source(ledger, document)
+        elif extract.get("job_id") or extract.get("segment_job_ids") or extract["status"] == "done":
+            _verify_ocr_sources(
+                ledger, document, extract.get("job_id"), extract.get("segment_job_ids"),
+                complete=extract["status"] == "done",
+            )
     return {"parent_key": parent_key, "sha256": facts["sha256"]}
 
 
@@ -842,6 +889,11 @@ def stage_for_extract(
     if not attachment.get("file_exists"):
         return {"stage": "extract", "status": "blocked", "reason": "missing_file"}
 
+    # Incremental embedding consumes this artifact's own OCR lineage. A later
+    # independent extraction for the same attachment must not restart OCR.
+    if artifact is not None and not force:
+        return {"stage": "extract", "status": "done", "reason": "normalized_artifact_exists"}
+
     # If this attachment was previously split into segments, the checkpoint
     # records the segment job ids. We must wait for all segments to finish
     # before declaring the extract stage done.
@@ -882,6 +934,13 @@ def stage_for_extract(
     # Recover the saved plan instead of treating a single segment as a document.
     if checkpoint and not force and (checkpoint.get("payload") or {}).get("segment_size"):
         return {"stage": "extract", "status": "pending", "reason": "segments_in_progress"}
+    # A shared cache hit can belong to another attachment. Plan the same
+    # completed job normalization will read, even across attachment keys.
+    if checkpoint and not force and checkpoint["status"] == "done":
+        source_id = (checkpoint.get("payload") or {}).get("extract_job_id")
+        source = ledger.get_extract_job(job_id=source_id) if source_id else None
+        if source and not source.get("selected_pages") and source["state"] in DONE_EXTRACT_STATES:
+            return {"stage": "extract", "status": "done", "job_id": source_id, "state": source["state"]}
     extract_jobs = [job for job in extract_jobs if not job.get("selected_pages")]
     done = next((job for job in extract_jobs if job["state"] in DONE_EXTRACT_STATES), None)
     if done is not None and not force:
@@ -897,12 +956,10 @@ def stage_for_extract(
             "reason": "completed_artifact_not_downloaded",
             "job_id": completed_job["job_id"],
         }
-    if artifact is None and not force:
+    if not force:
         active_job = next((job for job in extract_jobs if job["state"] in {"submitted", "running", "empty-result"}), None)
         if active_job:
             return {"stage": "extract", "status": "pending", "reason": "resume_in_progress", "job_id": active_job["job_id"]}
-    if artifact is not None and not force:
-        return {"stage": "extract", "status": "done", "reason": "normalized_artifact_exists"}
     return {"stage": "extract", "status": "pending", "reason": "full_rebuild" if force else "no_cached_extract"}
 
 
@@ -1082,6 +1139,11 @@ def _execute_document_stages(
     current = require_body_source(ledger, attachment_key, reviewed=True)
     if document.get("content_fingerprint") and current["content_fingerprint"] != document["content_fingerprint"]:
         raise ValueError(f"{attachment_key}: attachment changed since planning. Plan again.")
+    if document.get("expected_pdf_sha256"):
+        if sha256_file(current["file_path"]) != document["expected_pdf_sha256"]:
+            raise ValueError(f"{attachment_key}: PDF changed after preflight")
+        if any(s["stage"] == "normalize" and s["status"] == "done" for s in document["stages"]):
+            _verify_normalized_source(ledger, document)
 
     for stage in document["stages"]:
         stage_name = stage["stage"]
@@ -1331,9 +1393,9 @@ def _execute_extract_stage(
         segment_jobs=segment_jobs,
         extract_cache_dir=extract_cache_dir,
         merged_artifact_dir=extract_stage.get("merged_artifact_dir"),
-        # H2: a full rebuild must re-merge unconditionally so it can repair a
-        # truncated/stale merged_full.md left behind by a killed run.
-        force=is_full_rebuild or bool(previous_jobs) or bool(saved.get("segment_size")),
+        # The merge directory is keyed by attachment, not PDF digest. A fresh
+        # extraction must also replace a previous edition's merged markdown.
+        force=True,
     )
     return "done"
 
@@ -1608,53 +1670,35 @@ def _execute_normalize_stage(
 ) -> None:
     """Run offline markdown normalization for one document."""
 
-    # Find the extract job that has a downloaded artifact. Prefer the job id
-    # recorded by the extract stage so that attachments sharing the same PDF
-    # cache_key can reuse a single extract job without creating duplicate
-    # records.
-    extract_job: dict[str, Any] | None = None
-    segment_job_ids: list[str] | None = None
-    extract_checkpoint = ledger.get_checkpoint(attachment_key, "extract")
-    if (
-        extract_checkpoint is not None
-        and extract_checkpoint.get("status") != "done"
-        and extract_checkpoint.get("payload", {}).get("segment_job_ids")
-    ):
-        # M9 guard: a segmented extraction whose checkpoint never reached
-        # "done" (crash between segment completion and merge) must NOT fall
-        # through to the fallback below — it would pick any single downloaded
-        # segment fragment and normalize it as the full text (silent content
-        # truncation). Fail loudly instead; the extract stage re-runs and
-        # completes the merge on the next ingest.
-        raise ValueError(
-            f"segmented extraction for {attachment_key} is incomplete "
-            f"(extract checkpoint status={extract_checkpoint.get('status')}); "
-            "run extraction first"
-        )
-    if extract_checkpoint is not None and extract_checkpoint.get("status") == "done":
-        shared_job_id = extract_checkpoint.get("payload", {}).get("extract_job_id")
-        if shared_job_id:
-            candidate = ledger.get_extract_job(job_id=shared_job_id)
-            if candidate is not None and candidate["state"] in DONE_EXTRACT_STATES:
-                extract_job = candidate
-        segment_job_ids = extract_checkpoint.get("payload", {}).get("segment_job_ids")
+    # A cached plan names its exact source. For a fresh run use only the
+    # checkpoint just completed by this extraction, including shared hits.
+    planned = next((s for s in document.get("stages", []) if s["stage"] == "extract"), {})
+    if planned.get("status") == "done":
+        source = planned
+        source_id = planned.get("job_id")
+    else:
+        checkpoint = ledger.get_checkpoint(attachment_key, "extract")
+        if not checkpoint or checkpoint["status"] != "done":
+            raise ValueError(f"extraction for {attachment_key} is incomplete. Run extraction first.")
+        source = checkpoint.get("payload") or {}
+        source_id = source.get("extract_job_id")
+    segment_job_ids = source.get("segment_job_ids")
+    extract_job = ledger.get_extract_job(job_id=source_id) if source_id else None
+    if not extract_job or extract_job["state"] not in DONE_EXTRACT_STATES:
+        raise ValueError(f"no completed extract job for {attachment_key}. Run extraction first.")
+    if document.get("expected_pdf_sha256"):
+        _verify_ocr_sources(ledger, document, source_id, segment_job_ids)
 
-    if extract_job is None:
-        extract_jobs = [
-            j for j in ledger.list_extract_jobs(limit=None)
-            if j.get("attachment_key") == attachment_key and not j.get("selected_pages") and j["state"] in DONE_EXTRACT_STATES
-        ]
-        if not extract_jobs:
-            raise ValueError(f"no completed extract job for {attachment_key}; run extraction first")
-        extract_job = extract_jobs[0]
-
-    source_md: Path | None = None
-    merged_artifact_dir = extract_checkpoint.get("payload", {}).get("merged_artifact_dir") if extract_checkpoint else None
-    if merged_artifact_dir:
+    if segment_job_ids:
+        merged_artifact_dir = source.get("merged_artifact_dir")
+        if not merged_artifact_dir or not _all_segment_jobs_done(segment_job_ids, ledger)[0]:
+            raise ValueError(f"segmented extraction for {attachment_key} is incomplete")
         source_md = Path(merged_artifact_dir) / "merged_full.md"
         if not source_md.is_file():
             raise FileNotFoundError(f"merged markdown not found: {source_md}")
     else:
+        if extract_job.get("selected_pages"):
+            raise ValueError(f"refusing an isolated page range for {attachment_key}")
         artifact_dir = extract_job.get("artifact_dir") or extract_job.get("extract_dir")
         if not artifact_dir:
             raise ValueError(f"extract job {extract_job['job_id']} has no artifact_dir")

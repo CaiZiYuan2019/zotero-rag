@@ -255,6 +255,19 @@ class DeepSeekOCRProvider:
                     raise DeepSeekOCRError("Cached DeepSeek OCR request differs from this job")
                 if sha256_file(upload) != request["uploaded_pdf_sha256"]:
                     raise DeepSeekOCRError("Cached DeepSeek OCR upload checksum mismatch")
+                indices = request.get("selected_original_page_indices")
+                if (
+                    request.get("selected_pages") != selection
+                    or not isinstance(indices, list) or not indices
+                    or any(type(i) is not int or i < 0 for i in indices)
+                    or indices != _source_indices(selection, indices[-1] + 1)
+                    or (not selection and request["uploaded_pdf_sha256"] != source_hash)
+                ):
+                    raise DeepSeekOCRError("Cached DeepSeek OCR page map does not match the job")
+                # An existing response can be converted offline without the
+                # original. A pending upload must still match the live file.
+                if not response_path.is_file() and sha256_file(source) != source_hash:
+                    raise ValueError("Source PDF changed after job creation")
             else:
                 if response_path.exists():
                     raise DeepSeekOCRError("Missing request provenance for cached DeepSeek OCR response")
@@ -269,6 +282,11 @@ class DeepSeekOCRProvider:
                 }
                 _write_json(request_path, request)
             indices = request["selected_original_page_indices"]
+            import fitz
+
+            with _pdf_lock, fitz.open(upload) as doc:
+                if doc.page_count != len(indices):
+                    raise DeepSeekOCRError("DeepSeek OCR upload does not match its page map")
             if response_path.is_file():
                 body = json.loads(response_path.read_text(encoding="utf-8"))
                 pages = _checked_pages(body, purpose, len(indices))
@@ -281,8 +299,6 @@ class DeepSeekOCRProvider:
                 raise DeepSeekIncompleteResult(
                     f"DeepSeek OCR finish_reason=length on source pages {incomplete}"
                 )
-
-            import fitz
 
             extract_dir = output / "extract"
             with TemporaryDirectory(dir=output, prefix=".convert-") as staging:

@@ -9,6 +9,18 @@ from zoterorag.search import fulltext_search
 
 
 class FulltextSearchTests(unittest.TestCase):
+    def test_exclusions_apply_to_all_alternatives_and_substring_fallback(self) -> None:
+        ledger = StateLedger(":memory:")
+        self.addCleanup(ledger.close)
+        ledger.replace_document_chunks("DOC", [
+            dict(chunk_id=str(i), chunk_type="text", chunk_index=i, text=text)
+            for i, text in enumerate(("alpha gamma", "beta gamma", "alpha", "beta", "beta delta"))
+        ])
+        for query in ("alpha beta -gamma -delta", "lpha eta -gamma -delta"):
+            hits = fulltext_search(ledger, query, match_mode="any")
+            self.assertEqual({"alpha", "beta"}, {hit["text"] for hit in hits})
+        self.assertEqual([], fulltext_search(ledger, "alpha +gamma -alpha"))
+
     def test_fulltext_search_reads_normalized_chunks_without_embeddings(self) -> None:
         with workspace_tmpdir("fulltext-search-") as tmpdir:
             source_dir = tmpdir / "mineru"

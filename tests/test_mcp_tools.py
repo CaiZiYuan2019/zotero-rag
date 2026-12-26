@@ -125,7 +125,14 @@ class McpToolsTests(unittest.TestCase):
             try:
                 seed_library(context)
 
-                status = zotero_rag_status(context)
+                with patch("zoterorag.mcp.tools.LocalZotero.status", return_value={"read_ready": False}) as probe:
+                    status = zotero_rag_status(context)
+                    self.assertNotIn("zotero", status)
+                    probe.assert_not_called()
+                    checked = zotero_rag_status(context, check_zotero=True)
+                    probe.assert_called_once_with()
+                    self.assertFalse(checked.pop("zotero")["read_ready"])
+                    self.assertEqual(status, checked)
                 models = zotero_rag_list_models(context)
 
                 self.assertIn("library", status)

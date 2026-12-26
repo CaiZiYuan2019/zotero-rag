@@ -31,19 +31,15 @@ def fulltext_search(
     ensure_rerank_disabled(rerank)
     from .sources import select_hits
 
-    size = max(1, limit)
-    while True:
-        rows = ledger.search_chunks_fulltext(
-            query, document_id=document_id, chunk_type=chunk_type, limit=size, sort_by=sort_by, match_mode=match_mode,
-        )
-        identities = document_identities(ledger, (row["document_id"] for row in rows))
-        hits = select_hits(ledger, ((r, identities[r["document_id"]]) for r in rows),
-                           limit, include_duplicate_sources, distinct_documents=distinct_documents)
-        if len(hits) >= limit or len(rows) < size:
-            break
-        size *= 2
+    rows = ledger.rank_chunk_matches(
+        query, document_id=document_id, chunk_type=chunk_type, sort_by=sort_by, match_mode=match_mode,
+    )
+    identities = document_identities(ledger, (row["document_id"] for row in rows))
+    hits = select_hits(ledger, ((r, identities[r["document_id"]]) for r in rows),
+                       limit, include_duplicate_sources, distinct_documents=distinct_documents)
     results = []
-    for row, identity in hits:
+    for row in ledger.load_chunk_matches([r for r, _ in hits]):
+        identity = identities[row["document_id"]]
         images = []
         metadata = dict(row.get("metadata") or {})
         if row["chunk_type"] == "image":

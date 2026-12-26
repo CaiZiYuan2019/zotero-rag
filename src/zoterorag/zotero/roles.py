@@ -61,6 +61,15 @@ def require_body_source(
 ) -> dict[str, Any] | None:
     """Fail closed on changed roles at execution, including old jobs and re-embeds."""
     row = ledger.get_attachment(key) if key else None
+    if row is None and path is not None:
+        # A direct extraction may omit the key. An explicit bilingual role
+        # still protects a file with a neutral name such as "paper.pdf".
+        resolved = path.resolve()
+        for entry in ledger.conn.execute(
+            "SELECT file_path FROM attachments WHERE pdf_role='bilingual' AND file_path IS NOT NULL"
+        ):
+            if Path(entry[0]).resolve() == resolved:
+                raise ValueError("bilingual_read_only")
     if row is None:
         if reviewed or (path and looks_bilingual(path.name)):
             raise ValueError(

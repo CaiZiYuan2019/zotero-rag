@@ -115,7 +115,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "zotero_rag_status": {
         "type": "object",
-        "properties": {},
+        "properties": {
+            "check_zotero": {"type": "boolean", "default": False,
+                             "description": "Also check the local Desktop API, without reading item content."},
+        },
         "required": [],
         "additionalProperties": False,
     },
@@ -269,7 +272,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "zotero_rag_plan_reading_record": "Dry run only. Plan a new [AI] child note, or an explicitly requested annotation on a verified PDF. Do not guess coordinates. Never creates or updates anything.",
     "zotero_rag_inspect_state": "Inspect the local ledger via a fixed read-only view.",
     "zotero_rag_inspect_json": "Inspect supplied JSON at a dotted path, including numeric list indices.",
-    "zotero_rag_status": "Return ZoteroRAG runtime status, state summary, and ingest progress.",
+    "zotero_rag_status": "Return RAG status and ingest progress. Only set check_zotero for live Desktop operations. Cached searches do not need Zotero running.",
     "zotero_rag_list_models": "List available embedding model profiles.",
     "zotero_rag_metadata_search": "Search Zotero metadata only (no fulltext or vectors). Supports author/date/collection/tag/DOI/journal filters and sort_by including bm25.",
     "zotero_rag_list_collections": "List Zotero collections synced into the ledger (flat list or nested tree).",

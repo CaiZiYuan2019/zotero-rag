@@ -14,10 +14,14 @@
 
 ### 1.1 先读后查
 
-以下 PowerShell 示例从仓库根目录运行，使用项目内的 Python。`reading check` 和 `ocr-plan` 跳过运行时初始化，兼容旧账本。其他使用 `StateLedger` 的命令或服务在首次打开账本时会增量建表、加列。第一次使用新版前为旧运行时保留一致的备份。建表不触发 OCR 或向量重算。
+以下 PowerShell 示例从仓库根目录运行，使用项目内的 Python。`reading status`、`reading check` 和 `ocr-plan` 跳过运行时初始化，兼容旧账本。其他使用 `StateLedger` 的命令或服务在首次打开账本时会增量建表、加列。第一次使用新版前为旧运行时保留一致的备份。建表不触发 OCR 或向量重算。
+
+已有 RAG 检索和快照读取不依赖桌面端。需要实时对照、刷新、受检入库及其恢复、预演或写入时，启动 Zotero 并允许本机 API 通信。`reading status` 读取响应头，`--check-write` 额外核对已安装的本地 CLI 和既有授权。2026 年 12 月 26 日在 Zotero 10.0.11 实测 API v3 和授权检查通过，未做真实写入。按操作区分运行条件和故障状态见[使用手册](USAGE.md#11-系统要求)。
 
 ~~~powershell
 $py = '.\.conda\python.exe'
+& $py -m zoterorag reading status
+& $py -m zoterorag reading status --check-write
 & $py -m zoterorag reading check --parent-key ZQSRLMIZ
 & $py -m zoterorag ocr-plan
 ~~~
@@ -74,7 +78,7 @@ $py = '.\.conda\python.exe'
 
 `scan` 更新影子库、附件和集合。角色只需人工确认一次，原件不明确时省略 `--original-attachment-key`。配对前应确认同版同页，程序复查两份 PDF 的归属、页数和哈希。需要改变审核决定时用 `review include` 或 `review exclude` 后重扫。`reading role` 不会授予审核通过。补充材料用 `supplement` 单独审核。只有双语件时继续查书目和记录，等正文原件到位。
 
-最后一条命令返回 `job.job_id` 和 `plan`。核对只有一个目标、`expected_pdf_sha256`、`pages`、`bytes`、`stages` 和 `skipped` 后，才按需执行 `zoterorag ingest resume <JOB_ID> --execute`。这一步可能收费。本次只验证到 `planned` 和不带执行标志的恢复计划。受检任务恢复会再查实时归属和原文件 SHA-256，换件即停。增量计划检查可复用的整篇 OCR 和各分片的原件摘要，防止同键换版后沿用旧提取。旧的离线 `ingest start` 仍能使用，省略 `--checked-parent` 就没有实时对照。Agent 处理单篇时应走受检流程，避免直接发起不限范围的执行。
+最后一条命令返回 `job.job_id` 和 `plan`。核对只有一个目标、`expected_pdf_sha256`、`pages`、`bytes`、`stages` 和 `skipped` 后，才按需执行 `zoterorag ingest resume <JOB_ID> --execute`。这一步可能收费。本次只验证到 `planned` 和不带执行标志的恢复计划。受检任务恢复会再查实时归属和原文件 SHA-256，换件即停。增量计划验证实际复用的整篇 OCR 或每个分片的原件摘要。已有正文必须关联已完成的提取任务，分片还必须按顺序完整覆盖全篇。手工登记且缺少可核实提取来源的 Markdown 保留在库中，但受检计划会停止。旧的离线 `ingest start` 仍能使用，省略 `--checked-parent` 就没有实时对照。Agent 处理单篇时应走受检流程，避免直接发起不限范围的执行。
 
 ## 2. 数据结构及一致性
 
@@ -119,12 +123,13 @@ $py = '.\.conda\python.exe'
 - 只有用户需要保存时才写。默认单独新建书目下的子笔记，合并为一至三条判断，自动加 `[AI]`，可附物理页。超过 400 字符或三行有精简提示。按段转义 HTML，既有笔记无论来源都不更新。
 - 需要文内标注时必须点名实际 PDF 和物理页。`--selection` 默认高亮，配合 `--underline` 写下划线。页内文字层缺失、重复或仅有页号时返回 `suggestion_only`，保留页链接。也可给经版面核实的 `--note X Y` 便签或 `--rect X Y W H` 区域。参数为从左上角起算的 0 到 1 归一化坐标。只在写入时使用位置。工具检查范围，调用者需确认落点。
 - 以上示例均预演。仅在有保存授权时给同一命令追加 `--execute`。封装调用安装的 `zotero-mcp authorize-local --status` 确认服务身份、本机写权限及无 Web 凭据，再调用 `zotero-cli notes create` 或 `ann create`。不直接写 Zotero SQLite。若已存在同类同内容记录，返回 `check_existing` 供核对。
-- 写后用 Local API 回读新增键、父子关系、正文和选文等字段，核对通过才报告 `created`，并尝试刷新本地快照。`unverified` 或超时先查 Zotero，避免重复创建。只刷新失败时重新运行 `reading refresh`。本机验证了授权状态与两份 PDF 的选文预演，真实创建与故障回读由模拟测试覆盖，未在私人库试写。
+- 写后用 Local API 回读新增键、父子关系、正文和选文。文内标注还要核对原件摘要与物理页，便签核对中心点，区域核对矩形，坐标只在内存中使用。核对通过才报告 `created`，并尝试刷新本地快照。`unverified` 或超时先查 Zotero，避免重复创建。只刷新失败时重新运行 `reading refresh`。本机验证了授权状态与两份 PDF 的选文预演，真实创建与故障回读由模拟测试覆盖，未在私人库试写。
 
 ### 3.2 两个 MCP 各自的职责
 
 | 入口 | 用途 |
 |---|---|
+| `zotero_rag_status(check_zotero=true)` | 按需检查本机个人库 API。默认只查 RAG。读取状态不能证明可写 |
 | `zotero_rag_check_parent(parent_key)` | 检查实时条目、SQLite 和账本，不扫描或执行 |
 | `zotero_rag_search_reading_records(parent_key=...)` | 按需读快照。筛选项同 CLI。用 `record_key` 展开单条。HTTP 也提供 `POST /search/reading-records`，沿用检索鉴权 |
 | `zotero_rag_plan_reading_record(parent_key, text, ...)` | 只给计划及上游工具参数，没有写入开关。附件不明确时先查清，不能推断写入另一版本 |
@@ -280,4 +285,4 @@ M4 单篇 27 个正文问题中，512 无重叠时为 142 块、62,622 token，�
 - 在正式状态库的临时副本上从 v1 升到 v2。原有 924 个附件、424 份标准化记录、17,940 个块、879 批向量和两份索引保留。对标准化记录、块、批次和索引逐表比较内容摘要。`PRAGMA quick_check` 通过。正式账本与 WAL 的大小、修改时间前后相同。
 - 副本上先于扫描刷新 M4 两次，保持一条笔记与两条批注。全库手动刷新得到 47 篇、47 条子笔记、9 条批注。影子扫描后对原版生成 78 页计划并预演恢复，默认只显示计数。未改动真实 Zotero 条目，未在正式账本运行迁移、扫描、刷新、入库或重建。
 - 通过独立临时配置启动实际 stdio 服务，列出 13 个工具。复核 M4 的实时检查、元数据计数、记录查询、跨版同页链接及一次笔记和两次文内标注的预演。三次都未执行写入。
-- 本地回归命令为 `& $py -m pytest -q`。本次 544 项通过，另有一条 Starlette 测试客户端依赖弃用提醒。Ruff 检查通过。覆盖来源延迟、分页与并发、重复和删除、双语防护、模拟写后回读、分片、离线重放、布局、检索与预算。测试不依赖私人论文、笔记或线上密钥。样本原件、原始响应、查询日志、模型缓存和临时库均留在本地，未纳入源码。
+- 本地回归命令为 `& $py -m pytest -q`。复审修复后 574 项通过，另有一条 Starlette 测试客户端依赖弃用提醒。Ruff 检查通过。覆盖桌面端断连、来源延迟、分页与并发、重复和删除、双语防护、模拟写后回读、分片完整性、离线重放、布局、检索与预算。测试不依赖私人论文、笔记或线上密钥。样本原件、原始响应、查询日志、模型缓存和临时库均留在本地，未纳入源码。

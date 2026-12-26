@@ -118,9 +118,10 @@ zoterorag scan
 
 ### 4. 单篇入库和阅读记录
 
-先按父条目检查本机状态。`reading check` 和 `ocr-plan` 只读，`reading refresh` 只更新本地阅读快照。
+已有 RAG 检索和本地阅读快照查询可以在 Zotero 关闭时使用。实时对照、刷新、受检入库和写入需要运行 Zotero 并开启本机 API。`reading status --check-write` 可额外检查现有写授权。详见[使用手册](docs/USAGE.md#11-系统要求)。
 
 ~~~powershell
+zoterorag reading status
 zoterorag reading check --parent-key <PARENT_KEY>
 zoterorag reading refresh --parent-key <PARENT_KEY>
 zoterorag reading search --parent-key <PARENT_KEY>

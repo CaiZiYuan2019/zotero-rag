@@ -20,6 +20,8 @@
 4. 默认文本向量 profile 为 `qwen3vl_cloud_2560_text`（查询前可通过 `zoterorag models list` 确认）。
 5. 作者、集合、DOI 等过滤依赖已复制到台账的书目字段。字段缺失时记录缺口。
 
+已有 RAG 检索和阅读快照查询在 Zotero 关闭时仍可用。仅在需要实时核查、刷新、受检入库或预演写入时，按需检查 `zotero_rag_status(check_zotero=true)` 或 `zoterorag reading status`。准备写入时可用 `reading status --check-write` 检查本机授权。连不上桌面端时说明快照时效，保留离线检索，避免把缺少提示解读为没有批注。
+
 ## 选择查询方式
 
 - **简单查询（默认）**：查某篇文献、列出集合命中或定位一段解析文本时，主代理直接选用下列命令，给出结果与出处。需要报告时再执行步骤 8。

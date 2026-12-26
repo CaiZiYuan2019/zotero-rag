@@ -132,9 +132,10 @@ def build_fts_query(plan: QueryPlan) -> str:
     if must_clause:
         expr = f"({expr}) AND {must_clause}" if expr else must_clause
 
-    for term in plan.exclude:
-        if expr:
-            expr = f"{expr} NOT {_quote(term)}"
+    if plan.exclude and expr:
+        # FTS5 binds NOT more tightly than OR. Exclusions apply to every
+        # positive branch, including when match_mode is "any".
+        expr = f"({expr})" + "".join(f" NOT {_quote(term)}" for term in plan.exclude)
     return expr
 
 

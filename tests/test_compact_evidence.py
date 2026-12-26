@@ -13,6 +13,7 @@ from zoterorag.mcp.tools import (
     zotero_rag_search_multimodal,
     zotero_rag_search_text,
 )
+from zoterorag.search import fulltext_search
 from zoterorag.search.identity import SourceIdentity
 from zoterorag.search.sources import select_hits
 
@@ -120,6 +121,54 @@ def test_scope_precedes_fulltext_limits_and_applies_to_like(tmp_path, sort_by):
                 query, document_id="DOC2", limit=1, sort_by=sort_by
             )
             assert [x["chunk_id"] for x in hits] == ["DOC2:text:1"]
+
+
+@pytest.mark.parametrize("sort_by", ["bm25", "score"])
+def test_fulltext_filters_type_and_duplicates_before_limit(tmp_path, sort_by):
+    context = build_context(tmp_path)
+    with closing(context.ledger) as ledger:
+        seed_library(context)
+        text = ledger.list_chunks("DOC1", chunk_type="text")[0]
+        image = ledger.list_chunks("DOC1", chunk_type="image")[0]
+        rows = [
+            dict(text, chunk_id=f"DOC1:text:{i}", chunk_index=i, text="figure " * 6)
+            for i in range(12)
+        ]
+        ledger.replace_document_chunks("DOC1", [*rows, dict(image, chunk_index=12)])
+        for query in ("figure", "igure"):
+            hits = fulltext_search(
+                ledger,
+                query,
+                document_id="DOC1",
+                chunk_type="image",
+                limit=1,
+                sort_by=sort_by,
+            )
+            assert [h["chunk_id"] for h in hits] == [image["chunk_id"]]
+        second = dict(
+            ledger.get_normalized_artifact("DOC1"),
+            document_id="DOC2",
+            attachment_key="ATT2",
+        )
+        ledger.upsert_normalized_artifact(second)
+        ledger.replace_document_chunks(
+            "DOC2", [dict(text, document_id="DOC2", chunk_id="DOC2:text:1")]
+        )
+        artifacts = [
+            {"document_id": doc, "pdf_sha256": "a" * 64} for doc in ("DOC1", "DOC2")
+        ]
+        states = {"ATT1": "included_manual", "ATT2": "included_auto"}
+        with patch.object(
+            ledger, "retrieval_sources", return_value=(artifacts, states)
+        ):
+            for limit in (1, 2, 20):
+                hits = fulltext_search(ledger, "figure", sort_by=sort_by, limit=limit)
+                assert [h["document_id"] for h in hits] == ["DOC2"]
+                assert (
+                    hits[0]["metadata"]["duplicate_sources"][0]["document_id"] == "DOC1"
+                )
+            hits = fulltext_search(ledger, "figure", document_id="DOC1", limit=1)
+            assert hits[0]["document_id"] == "DOC1"
 
 
 def test_single_document_scopes_all_sources_before_top_k(tmp_path):

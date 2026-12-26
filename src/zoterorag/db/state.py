@@ -10,8 +10,12 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 import uuid
+
+
+if TYPE_CHECKING:
+    from ..search.query_parser import QueryPlan
 
 
 logger = logging.getLogger(__name__)
@@ -160,6 +164,21 @@ _METADATA_SORT_FIELDS = frozenset({"score", "bm25", "date", "date_added", "title
 # Upper bound on rows materialized by the pure-filter / candidate load path so
 # author/tag Python filtering never scans an unbounded table.
 _METADATA_SCAN_CAP = 5000
+
+
+def _substring_filter(plan: QueryPlan, columns: tuple[str, ...]) -> tuple[str, list[str]]:
+    """Preserve Boolean query semantics when FTS has no token match."""
+    # Only internal column names form the expression. Search terms remain parameters.
+    text = " || char(10) || ".join(f"coalesce({column}, '')" for column in columns)
+    contains = f"instr(lower({text}), ?) > 0"
+    optional = [*plan.terms, *plan.prefixes, *plan.phrases]
+    clauses = []
+    if optional:
+        joiner = " OR " if plan.match_mode == "any" else " AND "
+        clauses.append("(" + joiner.join(contains for _ in optional) + ")")
+    clauses.extend(contains for _ in plan.must)
+    clauses.extend(f"NOT ({contains})" for _ in plan.exclude)
+    return " AND ".join(clauses), [*optional, *plan.must, *plan.exclude]
 
 
 @dataclass(frozen=True)
@@ -1659,7 +1678,7 @@ class StateLedger:
     ) -> list[dict[str, Any]]:
         """Metadata search with a text path and a pure-filter path.
 
-        * Text path (query has usable terms): FTS5 ``MATCH`` (LIKE fallback) to
+        * Text path (query has usable terms): FTS5 ``MATCH`` (substring fallback) to
           gather candidate keys, then structured filters are applied, then
           sorting/truncation. ``sort_by="bm25"`` is only honoured here.
         * Pure-filter path (empty query but at least one filter or
@@ -1705,13 +1724,13 @@ class StateLedger:
         if has_query:
             want_bm25 = sort_by == "bm25"
             candidate_keys, bm25_scores = self._fts_candidate_keys(
-                build_fts_query(plan), terms, limit=limit, want_bm25=want_bm25
+                build_fts_query(plan), want_bm25=want_bm25
             )
             if not candidate_keys:
                 # FTS failed (None) or returned no matches ([]). Fall back to a
-                # LIKE candidate scan so substring recall matches the historic
+                # literal substring scan so partial-word recall matches the historic
                 # behaviour; bm25 scoring is unavailable on this path.
-                candidate_keys = self._like_candidate_keys(terms, filters, limit=limit)
+                candidate_keys = self._substring_candidate_keys(plan)
                 bm25_scores = {}
         else:
             # Pure-filter path cannot use bm25; fall back to date_added desc.
@@ -1737,9 +1756,7 @@ class StateLedger:
     def _fts_candidate_keys(
         self,
         fts_query: str,
-        terms: list[str],
         *,
-        limit: int,
         want_bm25: bool,
     ) -> tuple[list[str] | None, dict[str, float]]:
         """Return candidate keys from FTS (and bm25 scores) or ``None`` on error.
@@ -1751,68 +1768,29 @@ class StateLedger:
         if not fts_query:
             return [], {}
         try:
-            if want_bm25:
-                rows = self.conn.execute(
-                    """
-                    SELECT attachment_key, bm25(attachments_fts) AS rank
-                    FROM attachments_fts
-                    WHERE attachments_fts MATCH ?
-                    ORDER BY rank
-                    LIMIT ?
-                    """,
-                    (fts_query, max(limit * 10, limit)),
-                ).fetchall()
-                keys = [row["attachment_key"] for row in rows]
-                scores = {row["attachment_key"]: -float(row["rank"]) for row in rows}
-                return keys, scores
+            # Load keys first, so a small result limit cannot exclude every
+            # match in the requested collection or date range.
+            score = ", -bm25(attachments_fts) AS score" if want_bm25 else ""
             rows = self.conn.execute(
-                """
-                SELECT attachment_key
-                FROM attachments_fts
-                WHERE attachments_fts MATCH ?
-                LIMIT ?
-                """,
-                (fts_query, max(limit * 10, limit)),
+                f"SELECT attachment_key{score} FROM attachments_fts WHERE attachments_fts MATCH ?",
+                (fts_query,),
             ).fetchall()
-            return [row["attachment_key"] for row in rows], {}
+            keys = [row["attachment_key"] for row in rows]
+            scores = {row["attachment_key"]: float(row["score"]) for row in rows} if want_bm25 else {}
+            return keys, scores
         except sqlite3.Error:
-            logger.exception("FTS5 metadata search failed; falling back to LIKE")
+            logger.exception("FTS5 metadata search failed; falling back to substring search")
             return None, {}
 
-    def _like_candidate_keys(
-        self,
-        terms: list[str],
-        filters: "_MetadataFilters",
-        *,
-        limit: int,
-    ) -> list[str]:
-        if not terms:
-            return []
-        searchable_columns = (
-            "attachment_key",
-            "parent_key",
-            "relative_path",
-            "title",
-            "abstract",
-            "date_value",
-            "url",
-            "classification",
-            "source_quality",
-            "publication_title",
-            "doi",
-        )
-        where_parts = []
-        params: list[Any] = []
-        for term in terms:
-            like = f"%{term}%"
-            per_term = " OR ".join(
-                f"lower(coalesce({column}, '')) LIKE ?" for column in searchable_columns
-            )
-            where_parts.append(f"({per_term})")
-            params.extend([like] * len(searchable_columns))
-        sql = f"SELECT attachment_key FROM attachments WHERE {' AND '.join(where_parts)} LIMIT ?"
-        params.append(max(limit * 20, limit))
-        rows = self.conn.execute(sql, params).fetchall()
+    def _substring_candidate_keys(self, plan: QueryPlan) -> list[str]:
+        where, params = _substring_filter(plan, (
+            "attachment_key", "parent_key", "relative_path", "title", "abstract", "date_value",
+            "url", "classification", "source_quality", "publication_title", "doi",
+            "creators_json", "tags_json",
+            "(SELECT group_concat(CASE WHEN type='object' THEN json_extract(value, '$.collection_name') "
+            "ELSE value END, ' ') FROM json_each(collections_json))",
+        ))
+        rows = self.conn.execute(f"SELECT attachment_key FROM attachments WHERE {where}", params)
         return [row["attachment_key"] for row in rows]
 
     def _load_filtered_attachments(
@@ -1826,9 +1804,8 @@ class StateLedger:
         if candidate_keys is not None:
             if not candidate_keys:
                 return []
-            placeholders = ",".join("?" for _ in candidate_keys)
-            where.append(f"attachment_key IN ({placeholders})")
-            params.extend(candidate_keys)
+            where.append("attachment_key IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(candidate_keys))
         if filters.attachment_keys is not None:
             if not filters.attachment_keys:
                 return []
@@ -2572,118 +2549,91 @@ class StateLedger:
         sort_by: str = "score",
         match_mode: str = "all",
     ) -> list[dict[str, Any]]:
+        matches = self.rank_chunk_matches(
+            query, document_id=document_id, chunk_type=chunk_type, sort_by=sort_by, match_mode=match_mode,
+        )
+        return self.load_chunk_matches(matches[:limit])
+
+    def rank_chunk_matches(
+        self, query: str, *, document_id: str | None = None, chunk_type: str | None = None,
+        sort_by: str = "score", match_mode: str = "all",
+    ) -> list[dict[str, Any]]:
+        """Rank lightweight matches before duplicate selection and the final limit."""
         if sort_by not in {"score", "bm25"}:
             raise ValueError(f"invalid sort_by: {sort_by}")
-
         from ..search.query_parser import build_fts_query, parse_query, scoring_terms
 
         plan = parse_query(query, match_mode=match_mode)
-        terms = scoring_terms(plan)
         if plan.is_empty:
             return []
+        terms = scoring_terms(plan)
+        filters = []
+        params = []
+        for column, value in (("document_id", document_id), ("chunk_type", chunk_type)):
+            if value is not None:
+                filters.append(f"c.{column} = ?")
+                params.append(value)
+        scope = " AND ".join(filters) or "1"
 
-        def _load_chunks_by_ids(chunk_ids: list[str]) -> dict[str, sqlite3.Row]:
-            if not chunk_ids:
-                return {}
-            where = f"chunk_id IN ({','.join('?' for _ in chunk_ids)})"
-            params: list[Any] = list(chunk_ids)
-            if document_id is not None:
-                where += " AND document_id = ?"
-                params.append(document_id)
-            if chunk_type is not None:
-                where += " AND chunk_type = ?"
-                params.append(chunk_type)
-            sql = f"""
-                SELECT chunk_id, document_id, chunk_type, chunk_index, text,
-                       heading_path_json, prev_chunk_id, next_chunk_id,
-                       metadata_json, updated_at
-                FROM chunks
-                WHERE {where}
-                LIMIT ?
-            """
-            params.append(max(limit * 10, limit))
-            return {row["chunk_id"]: row for row in self.conn.execute(sql, params).fetchall()}
+        def rank(rows):
+            matches = []
+            for row in rows:
+                score = row["score"]
+                if score is None:
+                    score = chunk_match_score({
+                        "text": row["text"], "chunk_type": row["chunk_type"],
+                        "heading_path": json.loads(row["heading_path_json"]),
+                    }, terms)
+                matches.append({
+                    "document_id": row["document_id"], "chunk_id": row["chunk_id"],
+                    "chunk_index": row["chunk_index"], "score": score,
+                })
+            matches.sort(key=lambda m: (-m["score"], m["document_id"], m["chunk_index"], m["chunk_id"]))
+            return matches
 
+        # Do not pre-limit the FTS rows. An image or the preferred duplicate
+        # can follow arbitrarily many matching chunks from other documents.
+        columns = "c.chunk_id, c.document_id, c.chunk_index"
+        scoring = "c.text, c.heading_path_json, c.chunk_type, NULL AS score"
+        fields = "-bm25(chunks_fts) AS score" if sort_by == "bm25" else scoring
         try:
-            fts_query = build_fts_query(plan)
-            if fts_query:
-                if sort_by == "bm25":
-                    fts_rows = self.conn.execute(
-                        """
-                        SELECT chunk_id, bm25(chunks_fts) AS rank
-                        FROM chunks_fts
-                        WHERE chunks_fts MATCH ?
-                        AND (? IS NULL OR document_id = ?)
-                        ORDER BY rank
-                        LIMIT ?
-                        """,
-                        (fts_query, document_id, document_id, max(limit * 10, limit)),
-                    ).fetchall()
-                    bm25_scores = {row["chunk_id"]: -float(row["rank"]) for row in fts_rows}
-                    chunk_ids = [row["chunk_id"] for row in fts_rows]
-                else:
-                    fts_rows = self.conn.execute(
-                        """
-                        SELECT chunk_id
-                        FROM chunks_fts
-                        WHERE chunks_fts MATCH ?
-                        AND (? IS NULL OR document_id = ?)
-                        LIMIT ?
-                        """,
-                        (fts_query, document_id, document_id, max(limit * 10, limit)),
-                    ).fetchall()
-                    bm25_scores = {}
-                    chunk_ids = [row["chunk_id"] for row in fts_rows]
-                if chunk_ids:
-                    by_id = _load_chunks_by_ids(chunk_ids)
-                    results = []
-                    for chunk_id in chunk_ids:
-                        row = by_id.get(chunk_id)
-                        if row is None:
-                            continue
-                        item = decode_chunk_row(row)
-                        if sort_by == "bm25":
-                            item["score"] = bm25_scores.get(chunk_id, 0.0)
-                        else:
-                            item["score"] = chunk_match_score(item, terms)
-                        results.append(item)
-                    if sort_by == "bm25":
-                        results.sort(key=lambda item: item["score"], reverse=True)
-                    else:
-                        results.sort(
-                            key=lambda item: (item["score"], item["document_id"], -item["chunk_index"]),
-                            reverse=True,
-                        )
-                    return results[:limit]
+            matches = rank(self.conn.execute(
+                f"""SELECT {columns}, {fields} FROM chunks_fts
+                    JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id
+                    WHERE chunks_fts MATCH ? AND {scope}""",
+                (build_fts_query(plan), *params),
+            ))
+            if matches:
+                return matches
         except sqlite3.Error:
-            logger.exception("FTS5 fulltext search failed; falling back to LIKE")
+            logger.exception("FTS5 fulltext search failed; falling back to substring search")
 
-        # LIKE fallback (bm25 is unavailable without FTS; degrade to chunk score).
-        where_parts = []
-        params: list[Any] = []
-        for term in terms:
-            where_parts.append("lower(text) LIKE ?")
-            params.append(f"%{term}%")
-        if chunk_type is not None:
-            where_parts.append("chunk_type = ?")
-            params.append(chunk_type)
-        if document_id is not None:
-            where_parts.append("document_id = ?")
-            params.append(document_id)
-        sql = f"""
-            SELECT chunk_id, document_id, chunk_type, chunk_index, text,
-                   heading_path_json, prev_chunk_id, next_chunk_id,
-                   metadata_json, updated_at
-            FROM chunks
-            WHERE {' AND '.join(where_parts)}
-            ORDER BY document_id, chunk_index
-        """
-        rows = self.conn.execute(sql, params).fetchall()
-        results = [decode_chunk_row(row) for row in rows]
-        for item in results:
-            item["score"] = chunk_match_score(item, terms)
-        results.sort(key=lambda item: (item["score"], item["document_id"], -item["chunk_index"]), reverse=True)
-        return results[:limit]
+        # A partial word may not be an FTS token. Keep the scope, required
+        # terms, phrase boundaries and exclusions in the substring fallback.
+        substring, values = _substring_filter(plan, ("c.text",))
+        filters.append(substring)
+        params.extend(values)
+        return rank(self.conn.execute(
+            f"SELECT {columns}, {scoring} FROM chunks c WHERE {' AND '.join(filters)}", params,
+        ))
+
+    def load_chunk_matches(self, matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Load full text and metadata only for the returned evidence."""
+        by_id = {}
+        for start in range(0, len(matches), 500):
+            keys = [m["chunk_id"] for m in matches[start:start + 500]]
+            rows = self.conn.execute(
+                f"SELECT * FROM chunks WHERE chunk_id IN ({','.join('?' for _ in keys)})", keys,
+            )
+            by_id.update((row["chunk_id"], decode_chunk_row(row)) for row in rows)
+        results = []
+        for match in matches:
+            item = by_id.get(match["chunk_id"])
+            if item and item["document_id"] == match["document_id"]:
+                item["score"] = match["score"]
+                item["metadata"].update(match.get("metadata") or {})
+                results.append(item)
+        return results
 
     def mark_absent_attachments_deleted(self, present_attachment_keys: Iterable[str]) -> int:
         keys = sorted(set(present_attachment_keys))
