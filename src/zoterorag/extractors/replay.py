@@ -79,6 +79,30 @@ def read_cached_pages(pdf: Path, cache_dirs: Sequence[Path], doc, *, review_dige
     return source_hash, ordered, provenance
 
 
+def verify_job_page_review(source: dict, expected_pages: int) -> None:
+    """Recheck a pinned whole-PDF review before checked reuse, without submitting OCR."""
+    pin = source.get("payload", {}).get("page_review_sha256", "")
+    folder = source.get("artifact_dir")
+    if not folder:
+        if pin:
+            raise ValueError("Missing reviewed OCR cache directory")
+        return
+    directory = Path(folder)
+    manifest = directory / "manifest.json"
+    if not pin and not (directory / "page_review.json").exists():
+        if not manifest.is_file() or not json.loads(manifest.read_bytes()).get("page_review_sha256"):
+            return
+    if not pin or source.get("selected_pages"):
+        raise ValueError("Expected a pinned whole-PDF page review")
+    import fitz
+
+    upload = directory / "upload.pdf"
+    with _pdf_lock, fitz.open(upload) as doc:
+        digest, pages, _ = read_cached_pages(upload, [directory], doc, review_digests={directory: pin})
+    if digest != source["pdf_sha256"] or len(pages) != expected_pages:
+        raise ValueError("Reviewed OCR does not match the checked original")
+
+
 def replay_deepseek(
     pdf: Path,
     cache_dirs: Sequence[Path],

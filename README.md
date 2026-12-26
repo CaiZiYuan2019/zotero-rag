@@ -87,9 +87,13 @@ pip install -e ".[api,mcp,providers,pdf,lancedb,dev]"
 
 ### 2. 创建配置
 
+首次使用时，核对 `config/config.toml` 中的路径。以下命令只创建缺少的文件。已有库升级时请保留原来的 `data_dir` 或明确切换到已验收的新目录。示例配置和仓库中的本机配置可能指向不同的库。
+
 ```powershell
-Copy-Item config/config.example.toml config/config.toml
-New-Item -ItemType File .env
+if (-not (Test-Path -LiteralPath config/config.toml)) {
+    Copy-Item -LiteralPath config/config.example.toml -Destination config/config.toml
+}
+if (-not (Test-Path -LiteralPath .env)) { New-Item -ItemType File .env }
 ```
 
 根据本机环境修改 `config/config.toml` 中的 Zotero 路径、运行时目录、OCR、并发和嵌入 profile。默认 OCR provider 是 DeepSeek，默认文本和多模态向量 profile 使用 `qwen3-vl-embedding`。
@@ -188,7 +192,11 @@ zoterorag search-vector "similar figures to this" --mode multimodal
 zoterorag search-by-collection <COLLECTION_KEY> --query "glutaraldehyde"
 ```
 
-更适合 agent 使用的查询约定位于 [skills/zoterorag-query.md](skills/zoterorag-query.md)。它要求将检索结果与报告一并输出，并在报告中保留结果链接，便于复核检索依据。
+## 让 Agent 查证原文
+
+0.3.0 提供 [ZoteroRAG Research](skills/zoterorag-research/SKILL.md)。将整个 `skills/zoterorag-research/` 目录复制到 Codex 的技能目录后，可直接用 `$zoterorag-research` 调用。比如“在我的文库里找讨论稀疏注意力的论文，核对原文和图号，给我可回跳的页码，有笔记时只提示数量”。
+
+技能通过 [CLI、只读 SQL 和 Markdown 文件](skills/zoterorag-research/references/local-retrieval.md)筛选与查证。需要实时书目、导入或保存阅读记录时，再按[操作说明](skills/zoterorag-research/references/zotero.md)使用 Zotero MCP 或本机 CLI。无需给 ZoteroRAG 配置 MCP。已有的 [CLI 查询指南](skills/zoterorag-query.md)和[精确查询流程](skills/zoterorag-query/precise-query.md)仍可用于批量查证和报告归档。
 
 ## 服务与 agent 接入
 

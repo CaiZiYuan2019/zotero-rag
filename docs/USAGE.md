@@ -63,14 +63,14 @@ cd ZoteroRAG
 # 核心依赖（状态管理、配置、CLI）
 pip install -e .
 
-# 完整安装（API服务、外部provider、PDF处理）
-pip install -e ".[api,providers,pdf]"
+# 本地 CLI、PDF、外部服务和 LanceDB
+pip install -e ".[providers,pdf,lancedb]"
 
-# 开发环境（测试、lint）
-pip install -e ".[api,providers,pdf,dev]"
+# 包含 HTTP 和 RAG MCP 的完整开发环境
+pip install -e ".[api,mcp,providers,pdf,lancedb,dev]"
 
-# 当前配置的 LanceDB 后端使用 PyArrow 和 NumPy
-pip install -e ".[lancedb]"
+# 不打开运行时即可检查安装版本
+zoterorag --version
 ```
 
 ### 1.3 初始化
@@ -330,6 +330,8 @@ zoterorag scan --no-refresh-shadow # 使用已有影子库扫描
 zoterorag scan --limit 10
 ```
 
+扫描会将 Zotero 的 SQLite 主库和存在的 WAL 一起复制到临时目录，核对复制前后及副本的摘要，再从副本读取已提交的内容。遇到活动回滚日志或复制期间源文件变化会重试。超时时保留原影子库，等 Zotero 完成写入后再扫描。影子库反映的是已经落盘的内容，桌面端刚出现的条目可能仍需等一会儿。
+
 **分类结果说明：**
 
 | 分类 | 含义 | 后续行为 |
@@ -499,9 +501,11 @@ ingest 和 reembed 共用 `<data_dir>/state/ingest_runner.lock`。锁被占用�
 #### 复核已付费的异常页
 
 1. 用 `ocr-plan --details` 只读核对 PDF 摘要、页数、分片与可重放缓存。若 `rejected_caches` 非空，先检查对应请求和响应。估算中的未命中页数可能包含已经付费的异常响应。
-2. 遇到 `length`、明显漏识别、非法布局框或残留标记，保留原响应。任务进入 `failed_manual_review`，本地格式错误不会触发密钥冷却。按报错的物理页核对原件，尤其注意扫描图片页、横跨多行的表格和只有页眉的页面。
-3. 已复核的整件缓存可以附带 `page_review.json`。重放核验清单中的文件摘要、来源 PDF、原请求和响应、页索引、修订正文和所用补页。使用账本估算时还要求任务记录中的摘要吻合。原始结束状态保留。缺失或不一致的复核材料不能绕过截断检查。当前支持读取已有复核记录，补页与人工校阅需单独进行。
+2. 遇到 `length`、明显漏识别、无法核实的布局框损坏或残留标记，保留原响应，任务进入 `failed_manual_review`，本地格式错误不会触发密钥冷却。按报错的物理页核对原件，尤其注意扫描图片页、横跨多行的表格和只有页眉的页面。
+3. 已复核的整件缓存可以附带 `page_review.json`。重放核验清单中的文件摘要、来源 PDF、原请求和响应、页索引、修订正文和所用补页。使用账本估算或执行受检入库时，还会核对任务中的复核摘要。原始结束状态保留。缺失或不一致的复核材料不能绕过截断检查。当前支持读取已有复核记录，补页与人工校阅需单独进行。
 4. 替换了 PDF 时以新附件键和内容摘要重新预检。先确认原件完整、版本正确，再按单篇受检流程决定是否发给外部 OCR 和嵌入服务。旧文件的 OCR 不能复用到版本不同的新文件。
+
+若 `text` 框有四个坐标字段但含非数字值，转换器会在同页 PDF 文字层中核对整段正文。统一 Unicode 组合形式、空白及部分连字符，合并换行断开的单词，保留大小写、数值符号和区间。只有唯一匹配才保留段落与物理页，标记 `source=pdf_verified_text_no_bbox`，坐标留空。这条恢复规则不适用于图像、表格或没有可核对文字层的扫描件。
 
 ### 4.5 从已有解析结果重建向量库
 
@@ -565,7 +569,24 @@ zoterorag models activate --profile qwen3vl_cloud_2560_multimodal --mode multimo
 
 ## 5. 检索接口
 
-检索面相互独立：元数据 / 全文 / 向量互不自动回退或混合。需要交叉验证时由调用方分别查询。  
+### 用 Codex 查本地库
+
+[ZoteroRAG Research](../skills/zoterorag-research/SKILL.md) 使用项目 CLI、脚本与文件检索。以默认的 Codex 技能目录为例，在仓库根目录执行以下 PowerShell 命令可首次安装。已安装时按需同步同名文件，保留本地定制。
+
+~~~powershell
+$skills = if ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'skills' } else { Join-Path $HOME '.codex/skills' }
+New-Item -ItemType Directory -Force -Path $skills | Out-Null
+Copy-Item -LiteralPath './skills/zoterorag-research' -Destination $skills -Recurse
+~~~
+
+例如，调用 `$zoterorag-research` 在指定集合中按作者和年份筛选，逐篇查找某个方法的原句，按 PDF 物理页给出链接。复杂条件可通过 `inspect-sqlite --sql` 或 Python 的只读连接筛选，再对 `normalized_artifacts.document_md` 运行 `rg`。具体见[本地查询、精简响应与回取](../skills/zoterorag-research/references/local-retrieval.md)。普通检索会初始化 RAG 运行时。要求账本零写入时，只用独立检查命令、只读连接和文件。
+
+实时书目及写入使用上游 Zotero MCP 或 Zotero CLI，详见[阅读记录和单篇入库](../skills/zoterorag-research/references/zotero.md)。本项目第 7 节的 RAG MCP 是可选的检索入口，使用技能不要求注册该服务。
+
+### 检索范围和书目同步
+
+元数据、全文和向量检索互不自动回退或混合。需要交叉验证时由调用方分别查询。
+
 `score` 一律**越大越相关**（含 `sort_by=bm25`；内部对 FTS5 `bm25()` 取负）。
 
 首次使用新元数据能力前，建议同步一次书目与集合（只改 `state.sqlite` / FTS，不触发 MinerU 或嵌入）：

@@ -244,6 +244,8 @@ class Qwen3VLEmbeddingProvider:
             raise QwenEmbeddingError(
                 f"qwen embedding dimension mismatch: got {len(vector)}, expected {self.dimension}"
             )
+        if not all(map(math.isfinite, vector)):
+            raise QwenEmbeddingError("qwen embedding returned a non-finite vector")
         return EmbeddingVector(input_id=item.input_id, vector=vector)
 
     def _payload_for_input(self, item: EmbeddingInput) -> dict[str, Any]:

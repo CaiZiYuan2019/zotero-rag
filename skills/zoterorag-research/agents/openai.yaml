@@ -1,0 +1,4 @@
+interface:
+  display_name: "ZoteroRAG Research"
+  short_description: "用 ZoteroRAG 查证原文和图表，联用 Zotero MCP 管理阅读记录与入库"
+  default_prompt: "用 $zoterorag-research 查我的 Zotero 文库，核对论文原文和图表，给出页码与回跳链接，有批注时只提示数量。"

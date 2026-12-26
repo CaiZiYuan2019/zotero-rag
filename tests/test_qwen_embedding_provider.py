@@ -51,6 +51,17 @@ class EndpointValidationTests(unittest.TestCase):
 
 
 class QwenEmbeddingProviderTests(unittest.TestCase):
+    def test_nonfinite_response_is_rejected_before_indexing(self) -> None:
+        response = FakeQwenResponse(dimension=2560)
+        body = response.json()
+        body["output"]["embeddings"][0]["embedding"][3] = float("inf")
+        client = FakeQwenClient(dimension=2560, responses=[response])
+        provider = Qwen3VLEmbeddingProvider(api_key="fixture", client=client)
+        with patch.object(response, "json", return_value=body):
+            with self.assertRaisesRegex(QwenEmbeddingError, "non-finite"):
+                provider.embed([EmbeddingInput(input_id="test", text="test", role="query")])
+        self.assertEqual(len(client.posts), 1)
+
     def test_text_query_payload_uses_query_instruction_and_dimension(self) -> None:
         client = FakeQwenClient(dimension=2560)
         provider = Qwen3VLEmbeddingProvider(api_key="sk-test-secret", client=client)

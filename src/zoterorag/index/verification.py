@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -156,6 +157,8 @@ def _verify_sqlite_store(
                     continue
                 if not isinstance(vector, list) or len(vector) != expected_dimension:
                     dimension_errors += 1
+                elif not all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
+                    errors.append(f"nonfinite_vector:{vector_row['record_id']}")
             if registered_documents != actual_documents:
                 errors.append(f"document_count_mismatch:{registered_documents}!={actual_documents}")
             if registered_chunks != actual_chunks:
@@ -224,6 +227,8 @@ def _verify_lancedb_store(
                     continue
                 if not isinstance(vector, list) or len(vector) != expected_dimension:
                     dimension_errors += 1
+                elif not all(isinstance(x, (float, int)) and math.isfinite(x) for x in vector):
+                    errors.append(f"nonfinite_vector:{record_id}")
         actual_documents = len(documents)
 
         if registered_documents != actual_documents:

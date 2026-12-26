@@ -142,6 +142,19 @@ class LocalVectorStoreVersionCleanupTests(unittest.TestCase):
 
 
 class LocalVectorStoreTests(unittest.TestCase):
+    def test_nonfinite_vectors_cannot_be_indexed_or_queried(self) -> None:
+        with workspace_tmpdir("local-vector-nonfinite-") as tmpdir:
+            store = LocalVectorStore(tmpdir / "vectors.sqlite", profile_name="p", dimension=2)
+            try:
+                for bad in (float("nan"), float("inf"), -float("inf")):
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        store.upsert([VectorRecord("r", "d", "c", [bad, 0.], "bad")])
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        store.search([bad, 1.])
+                self.assertEqual([], store.search([1., 0.]))
+            finally:
+                store.close()
+
     def test_search_skips_corrupt_vector_json(self) -> None:
         with workspace_tmpdir("local-vector-corrupt-") as tmpdir:
             store = LocalVectorStore(tmpdir / "vectors.sqlite", profile_name="p1", dimension=3)

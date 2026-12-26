@@ -132,6 +132,17 @@ def _biblio_attachment(**overrides: object) -> dict[str, object]:
 
 
 class MetadataSearchFilterTests(unittest.TestCase):
+    def test_metadata_signed_prefix_filters_apply_before_ranking(self) -> None:
+        ledger = StateLedger(":memory:")
+        self.addCleanup(ledger.close)
+        ledger.upsert_attachments([
+            _biblio_attachment(attachment_key=f"BIB{i}", title=title)
+            for i, title in enumerate(["alpha beta", "alpha alphabet", "delta beta gamma", "delta"])
+        ])
+        for terms in ("alpha delta", "lpha elta"):
+            hits = metadata_search(ledger, f"{terms} +bet* -gam*", match_mode="any", sort_by="bm25")
+            self.assertEqual(["BIB0"], [hit["chunk_id"] for hit in hits])
+
     def test_metadata_filters_and_exclusions_precede_the_result_limit(self) -> None:
         ledger = StateLedger(":memory:")
         self.addCleanup(ledger.close)

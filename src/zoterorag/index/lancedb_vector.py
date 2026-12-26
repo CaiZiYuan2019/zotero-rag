@@ -11,7 +11,7 @@ from typing import Any, Iterable
 
 from filelock import FileLock
 
-from .local_vector import VectorRecord, cosine_similarity
+from .local_vector import VectorRecord, cosine_similarity, require_finite_vector
 
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,7 @@ class LanceDBVectorStore:
                         f"record {record.record_id} has dimension {len(record.vector)}, "
                         f"expected {self.dimension}"
                     )
+                require_finite_vector(record.vector)
             table = self._ensure_table(table_name)
             typed = _has_vector_column(table)
             rows = [
@@ -176,16 +177,24 @@ class LanceDBVectorStore:
             copied = 0
             table = None
             for rows, matrix in _vector_batches(active_table, self.dimension):
+                if matrix is not None:
+                    import numpy as np
+
+                    finite = np.isfinite(matrix).all(axis=1)
                 retained = []
                 for i, row in enumerate(rows):
                     if row.get("document_id") in excluded:
                         continue
+                    if matrix is not None and not finite[i]:
+                        raise ValueError("non-finite vector in active table")
                     if table is None:
                         table = self._ensure_table(staged_table_name)
                         typed = _has_vector_column(table)
                     vector = matrix[i] if matrix is not None else _parse_vector_json(row.pop("vector_json", None))
                     if len(vector) != self.dimension:
                         raise ValueError(f"invalid vector dimension for {row['record_id']}")
+                    if matrix is None:
+                        require_finite_vector(vector)
                     rid = _strip_version_prefix(row["record_id"], active_version)
                     row["record_id"] = rid if index_version == "legacy" else f"{index_version}:{rid}"
                     row["profile_name"] = self.profile_name
@@ -246,6 +255,10 @@ class LanceDBVectorStore:
                 exclude_document_ids=exclude_document_ids,
             )
             indexed = self.upsert(records, index_version=index_version)
+            # The first image batch can be empty. Publish an actual, typed
+            # zero-row table so the active version remains readable/verifiable.
+            if not copied and not indexed:
+                self._ensure_table(_table_name(index_version))
             self.publish_version(index_version)
             return copied, indexed, self.counts(index_version=index_version)
 
@@ -360,6 +373,7 @@ class LanceDBVectorStore:
             raise ValueError(
                 f"query vector has dimension {len(query_vector)}, expected {self.dimension}"
             )
+        require_finite_vector(query_vector)
         active_version = self.active_version()
         table_name = _table_name(active_version)
         try:
@@ -651,13 +665,18 @@ def _score_rows(table: Any, query: list[float]):
             for row in rows:
                 vector = _parse_vector_json(row.get("vector_json"))
                 if vector:
+                    require_finite_vector(vector)
                     yield row, cosine_similarity(query, vector)
             continue
         import numpy as np
 
+        if not np.isfinite(matrix).all():
+            raise ValueError("non-finite vector in active table")
         dots = np.einsum("ij,j->i", matrix, query)
         norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix)) * np.linalg.norm(query)
         scores = np.divide(dots, norms, where=norms != 0, out=np.zeros_like(dots))
+        if not np.isfinite(scores).all():
+            raise ValueError("non-finite similarity score")
         yield from zip(rows, scores.tolist(), strict=True)
 
 

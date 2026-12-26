@@ -267,6 +267,55 @@ class DeepSeekProviderTests(unittest.TestCase):
         self.assertEqual("DeepSeekIncompleteResult", failed["error_code"])
         self.assertFalse((self.cache / job["cache_key"] / "manifest.json").exists())
 
+    def test_broken_box_followed_by_valid_marker_requires_review(self):
+        self.client.post.return_value.json.return_value = result([
+            page(0, marker("text", "lost text", "5,2,il,8") + marker("text", "valid")),
+            page(1, marker("text", "unmatched <｜/box｜>")),
+        ])
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, r"source pages \[1, 2\]"):
+            self.fetch(self.job("1-2"))
+        self.assertTrue((self.cache / "response.json").is_file())
+        self.assertFalse((self.cache / "manifest.json").exists())
+
+    def test_text_with_unreadable_coordinate_is_kept_only_if_the_pdf_confirms_it(self):
+        self.client.post.return_value.json.return_value = result([
+            page(0, marker("text", "source page 3", "5,2,il,8") + marker("title", "Section")),
+        ])
+        self.fetch(self.job("3"))
+        blocks = json.loads((self.cache / "extract/deepseek_content_list.json").read_bytes())
+        self.assertEqual(["source page 3", "Section"], [b["text"] for b in blocks])
+        self.assertEqual("pdf_verified_text_no_bbox", blocks[0]["source"])
+        self.assertEqual(2, blocks[0]["source_page_idx"])
+        self.assertNotIn("bbox", blocks[0])
+
+    def test_unreadable_coordinate_requires_exact_numbers_and_word_boundaries(self):
+        from zoterorag.extractors.deepseek_converter import parse_page
+
+        pdf = Mock()
+        for source, recognized in (
+            ("-12.5", "12.5"), ("− 12.5", "12.5"), ("10–20 mg", "1020 mg"),
+            ("10-20 mg", "20 mg"), ("12.5", "12"), ("12.5", "5"), ("12.50", "12.5"),
+            ("2 500", "2500"), ("mM", "mm"), ("treatment", "treat"), ("yes yes", "yes"),
+        ):
+            with self.subTest(source=source, recognized=recognized):
+                pdf.get_text.return_value = source
+                with self.assertRaisesRegex(ValueError, "layout box"):
+                    list(parse_page(marker("text", recognized, "5,2,il,8"), pdf_page=pdf))
+        pdf.get_text.return_value = "TIR–RGB multi- \nmodal analysis -12.5"
+        text = "TIR-RGB multimodal analysis -12.5"
+        self.assertEqual(list(parse_page(marker("text", text, "5,2,il,8"), pdf_page=pdf)),
+                         [("verified_text_no_box", None, text)])
+
+    def test_fully_spanned_row_does_not_shift_the_next_row(self):
+        from zoterorag.extractors.deepseek_converter import html_table_to_md
+
+        md = html_table_to_md(
+            '<table><tr><th>Name</th><th>Value</th></tr>'
+            '<tr><td rowspan="2">A</td><td rowspan="2">1</td></tr><tr></tr>'
+            '<tr><td>B</td><td>2</td></tr></table>'
+        )
+        self.assertEqual(["| A | 1 |", "| A | 1 |", "| B | 2 |"], md.splitlines()[-3:])
+
     def test_bad_layout_needs_page_review_without_key_cooldown(self):
         from zoterorag.extractors.key_pool import ApiKeyRef, ExtractorKeyPool
 
@@ -332,7 +381,20 @@ class DeepSeekProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(DeepSeekIncompleteResult, "ledger"):
                 read_cached_pages(self.source, [self.cache], doc, review_digests={self.cache: ""})
         self.assertEqual(sha256_file(raw), review["response_sha256"])
+        from zoterorag.pipeline.ingest import _verify_ocr_sources
+
+        ledger = Mock()
+        ledger.get_extract_job.return_value = {
+            "provider": "deepseek", "state": "downloaded", "pdf_sha256": digest,
+            "artifact_dir": str(self.cache), "payload": {"page_review_sha256": pin},
+        }
+        document = {"expected_pdf_sha256": digest, "pages": 4}
+        _verify_ocr_sources(ledger, document, "whole", None)
+        with self.assertRaisesRegex(ValueError, "Invalid OCR page review"):
+            _verify_ocr_sources(ledger, {**document, "pages": 3}, "whole", None)
         (retry / "response.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "Invalid OCR page review"):
+            _verify_ocr_sources(ledger, document, "whole", None)
         with self.assertRaisesRegex(DeepSeekIncompleteResult, "response.json"):
             self.fetch(job)
         raw.unlink()

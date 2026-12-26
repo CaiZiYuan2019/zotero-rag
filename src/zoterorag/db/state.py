@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Iterable
+import unicodedata
 import uuid
 
 
@@ -166,19 +167,37 @@ _METADATA_SORT_FIELDS = frozenset({"score", "bm25", "date", "date_added", "title
 _METADATA_SCAN_CAP = 5000
 
 
+def _has_word_prefix(text: str, prefix: str) -> bool:
+    # Mirror unicode61 for ordinary scientific names: a prefix such as
+    # TNF-a* is a phrase with an open final token, even when a space or a
+    # different dash separates the words. Do not match 'bet*' in 'alphabet'.
+    def words(value):
+        folded = unicodedata.normalize("NFD", value.casefold())
+        plain = "".join(ch for ch in folded if not unicodedata.combining(ch))
+        return " ".join(re.findall(r"[^\W_]+", plain))
+
+    needle = words(prefix)
+    return bool(needle) and " " + needle in " " + words(text)
+
+
 def _substring_filter(plan: QueryPlan, columns: tuple[str, ...]) -> tuple[str, list[str]]:
     """Preserve Boolean query semantics when FTS has no token match."""
     # Only internal column names form the expression. Search terms remain parameters.
     text = " || char(10) || ".join(f"coalesce({column}, '')" for column in columns)
     contains = f"instr(lower({text}), ?) > 0"
-    optional = [*plan.terms, *plan.prefixes, *plan.phrases]
+    prefix = f"has_word_prefix({text}, ?)"
+    optional = [*plan.terms, *plan.phrases]
     clauses = []
-    if optional:
+    if optional or plan.prefixes:
         joiner = " OR " if plan.match_mode == "any" else " AND "
-        clauses.append("(" + joiner.join(contains for _ in optional) + ")")
+        clauses.append("(" + joiner.join([contains] * len(optional) + [prefix] * len(plan.prefixes)) + ")")
     clauses.extend(contains for _ in plan.must)
+    clauses.extend(prefix for _ in plan.must_prefixes)
     clauses.extend(f"NOT ({contains})" for _ in plan.exclude)
-    return " AND ".join(clauses), [*optional, *plan.must, *plan.exclude]
+    clauses.extend(f"NOT ({prefix})" for _ in plan.exclude_prefixes)
+    return " AND ".join(clauses), [
+        *optional, *plan.prefixes, *plan.must, *plan.must_prefixes, *plan.exclude, *plan.exclude_prefixes,
+    ]
 
 
 @dataclass(frozen=True)
@@ -338,6 +357,7 @@ class StateLedger:
             check_same_thread=False,
         )
         raw_conn.row_factory = sqlite3.Row
+        raw_conn.create_function("has_word_prefix", 2, _has_word_prefix, deterministic=True)
         self.conn: sqlite3.Connection = _ThreadSafeConnection(raw_conn, self._lock)
         self._configure()
         self.migrate()
@@ -1390,6 +1410,16 @@ class StateLedger:
         if batch is None:
             raise KeyError(f"embedding batch not found after upsert: {batch_hash}")
         return batch
+
+    def fail_embedding_attempt(self, batch_hash: str, attempt_id: str) -> None:
+        """A failed worker must not cancel a newer retry of the same batch."""
+        with self.conn:
+            self.conn.execute(
+                """UPDATE embedding_batches SET status = 'failed', updated_at = ?
+                   WHERE batch_hash = ? AND status = 'running'
+                     AND json_extract(payload_json, '$.attempt_id') = ?""",
+                (utc_now(), batch_hash, attempt_id),
+            )
 
     def mark_stale_embedding_batches_failed(
         self,

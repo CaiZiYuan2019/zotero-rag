@@ -939,6 +939,39 @@ class BatchPublishTests(unittest.TestCase):
             backend=backend,
         )
 
+    def test_invalid_vectors_fail_the_attempt_and_allow_immediate_retry(self) -> None:
+        with workspace_tmpdir("batch-invalid-vector-") as tmpdir:
+            ledger = self._make_ledger(tmpdir)
+            try:
+                seed_markdown_document(tmpdir, ledger, document_id="DOC_A", text="evidence")
+                provider = CountingProvider()
+                for invalid in ([], [0.0] * 7, [float("inf")] * 8):
+                    def bad_embed(inputs):
+                        return [EmbeddingVector(inputs[0].input_id, invalid)] if invalid else []
+
+                    with patch.object(provider, "embed", side_effect=bad_embed), self.assertRaises(ValueError):
+                        index_normalized_document(
+                            ledger=ledger, vector_store_dir=tmpdir / "vectors", profile_name="stub_text",
+                            document_id="DOC_A", provider=provider,
+                        )
+                    self.assertEqual([], ledger.list_embedding_batches(status="running"))
+                    self.assertEqual(1, len(ledger.list_embedding_batches(status="failed")))
+                older = self._stage(ledger, tmpdir, "DOC_A")
+                newer = self._stage(ledger, tmpdir, "DOC_A")
+                self.assertEqual(older.batch_hash, newer.batch_hash)
+                with patch("zoterorag.embeddings.indexer.open_vector_store", side_effect=ValueError("broken")):
+                    with self.assertRaisesRegex(ValueError, "broken"):
+                        publish_staged_documents(ledger=ledger, staged=[older])
+                    self.assertEqual("running", ledger.get_embedding_batch(newer.batch_hash)["status"])
+                    with self.assertRaisesRegex(ValueError, "broken"):
+                        publish_staged_documents(ledger=ledger, staged=[newer])
+                    self.assertEqual("failed", ledger.get_embedding_batch(newer.batch_hash)["status"])
+                retry = self._stage(ledger, tmpdir, "DOC_A")
+                publish_staged_documents(ledger=ledger, staged=[retry])
+                self.assertEqual("completed", ledger.get_embedding_batch(retry.batch_hash)["status"])
+            finally:
+                ledger.close()
+
     def test_three_documents_stage_then_publish_once(self) -> None:
         with workspace_tmpdir("batch-publish-") as tmpdir:
             ledger = self._make_ledger(tmpdir)

@@ -103,6 +103,13 @@ def _verify_ocr_sources(
             raise ValueError(error)
         if complete and source["state"] not in DONE_EXTRACT_STATES:
             raise ValueError(error)
+        if source.get("provider") == "deepseek" and source["state"] in DONE_EXTRACT_STATES:
+            from ..extractors.replay import verify_job_page_review
+
+            try:
+                verify_job_page_review(source, document["pages"])
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(f"{error} Invalid OCR page review.") from exc
         return source
 
     if not segment_ids:

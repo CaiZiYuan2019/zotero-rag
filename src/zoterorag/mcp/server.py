@@ -24,6 +24,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import EmbeddedResource, ImageContent, TextContent, Tool
 
+from .. import __version__
 from ..config import AppConfig
 from ..db import StateLedger
 from ..index.lancedb_vector import warmup_lancedb_connection
@@ -46,7 +47,7 @@ from .tools import (
 )
 
 SERVER_NAME = "zoterorag"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
 
 ITEM_KEY = {"type": "string", "pattern": "^[A-Z0-9]{8}$"}
 PAGE = {"type": "integer", "minimum": 1, "description": "One-based physical PDF page."}
@@ -319,7 +320,7 @@ async def serve(config: AppConfig, ledger: StateLedger, *, config_path: Path | N
     separate thread prevents the MCP stdio heartbeat from starving and avoids
     deadlocks with LanceDB's internal background event loop.
     """
-    server = Server(SERVER_NAME)
+    server = Server(SERVER_NAME, version=SERVER_VERSION)
     context = McpToolContext(config, ledger, config_path or default_config_path())
     tools = _make_tools()
 

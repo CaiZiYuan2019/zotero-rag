@@ -158,9 +158,9 @@ def _verify_page_content(pages: list[dict], doc: Any, indices: list[int]) -> Non
     for page in pages:
         if page["text"].strip():
             try:
-                for _, _, content in parse_page(page["text"]):
-                    if "<｜ref｜>" in content or "<｜box｜>" in content:
-                        raise ValueError("Unparsed layout marker")
+                # Validate every block, including broken markers between boxes.
+                for _ in parse_page(page["text"], pdf_page=doc[page["index"]]):
+                    pass
             except ValueError:
                 invalid.append(indices[page["index"]] + 1)
             continue

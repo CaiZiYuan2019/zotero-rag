@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..backup import create_backup, plan_restore_backup, resolve_backup_manifest
 from ..config.settings import find_env_root as _find_project_root
 from ..diagnostics import run_runtime_diagnostics
@@ -138,7 +139,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     docs_disabled = config.server.require_api_token
     app = FastAPI(
         title="ZoteroRAG",
-        version="0.1.0",
+        version=__version__,
         docs_url=None if docs_disabled else "/docs",
         redoc_url=None if docs_disabled else "/redoc",
         openapi_url=None if docs_disabled else "/openapi.json",

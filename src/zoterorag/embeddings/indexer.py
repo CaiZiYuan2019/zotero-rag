@@ -7,10 +7,11 @@ import json
 import mimetypes
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from ..db import StateLedger
 from ..zotero.roles import require_body_source
-from ..index.local_vector import open_vector_store, VectorRecord
+from ..index.local_vector import open_vector_store, require_finite_vector, VectorRecord
 from ..search.identity import document_identities
 from ..search.results import SearchResult, ensure_rerank_disabled, sanitize_results_for_consumer
 from .base import EmbeddingInput, EmbeddingProvider, StubEmbeddingProvider
@@ -72,6 +73,7 @@ class StagedDocument:
     vector_path: Path
     input_ids: list[str]
     profile_enabled: bool
+    attempt_id: str = ""
 
 
 def _resolve_embedding_provider(
@@ -210,6 +212,7 @@ def stage_indexed_document(
             f"provider dimension {embedding_provider.dimension} does not match profile {profile_name} "
             f"dimension {profile['dimension']}"
         )
+    attempt_id = uuid4().hex
     ledger.upsert_embedding_batch(
         batch_hash=batch_hash,
         profile_name=profile_name,
@@ -223,9 +226,23 @@ def stage_indexed_document(
         payload={
             "input_ids": [item.input_id for item in inputs],
             "dimension": embedding_provider.dimension,
+            "attempt_id": attempt_id,
         },
     )
-    vectors = {item.input_id: item.vector for item in embedding_provider.embed(inputs)}
+    try:
+        vectors = {}
+        for item in embedding_provider.embed(inputs):
+            if len(item.vector) != embedding_provider.dimension:
+                raise ValueError("Invalid embedding vector dimension")
+            require_finite_vector(item.vector)
+            if item.input_id in vectors:
+                raise ValueError("Duplicate embedding input ID")
+            vectors[item.input_id] = item.vector
+        if vectors.keys() != {item.input_id for item in inputs}:
+            raise ValueError("Embedding response does not match the requested inputs")
+    except Exception:
+        ledger.fail_embedding_attempt(batch_hash, attempt_id)
+        raise
     records = [
         VectorRecord(
             record_id=f"{profile_name}:{chunk['chunk_id']}",
@@ -265,6 +282,7 @@ def stage_indexed_document(
         vector_path=vector_path,
         input_ids=[item.input_id for item in inputs],
         profile_enabled=bool(profile["enabled"]),
+        attempt_id=attempt_id,
     )
 
 
@@ -301,13 +319,14 @@ def publish_staged_documents(
         run_hash = hashlib.sha256(
             "\n".join(sorted(document.batch_hash for document in documents)).encode("utf-8")
         ).hexdigest()
-        store = open_vector_store(
-            vector_path,
-            profile_name=profile_name,
-            dimension=documents[0].dimension,
-            backend=backend,
-        )
+        store = None
         try:
+            store = open_vector_store(
+                vector_path,
+                profile_name=profile_name,
+                dimension=documents[0].dimension,
+                backend=backend,
+            )
             # Sweep leftover staged versions before staging this run. The
             # run_hash version cannot exist yet, so no exemption is needed;
             # delete_version itself refuses to delete the active version; and
@@ -330,8 +349,13 @@ def publish_staged_documents(
                 index_version=run_hash,
                 exclude_document_ids=[document.document_id for document in documents],
             )
+        except Exception:
+            for document in documents:
+                ledger.fail_embedding_attempt(document.batch_hash, document.attempt_id)
+            raise
         finally:
-            store.close()
+            if store is not None:
+                store.close()
 
         # Bookkeeping after publish. A crash inside this window leaves the
         # group's batch rows "running", so the reuse fast path does not hit on

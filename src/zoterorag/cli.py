@@ -7,6 +7,7 @@ import sys
 import sqlite3
 from typing import Any
 
+from . import __version__
 from .backup import create_backup, plan_restore_backup, resolve_backup_manifest, restore_backup, verify_manifest_files
 from .api.server import serve_api, validate_serve_access
 from .config import load_config
@@ -108,6 +109,7 @@ def _embedding_provider(profile: dict[str, Any], args: argparse.Namespace, proje
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zoterorag")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", default="config/config.toml")
     from . import inspect_tools
     sub = parser.add_subparsers(dest="command", required=True)

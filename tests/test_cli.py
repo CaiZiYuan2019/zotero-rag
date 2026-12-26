@@ -4,10 +4,12 @@ import io
 import json
 from contextlib import redirect_stdout
 from pathlib import Path
+import tomllib
 import unittest
 from unittest.mock import patch
 
 from tests._support import workspace_tmpdir
+from zoterorag import __version__
 from zoterorag.cli import build_parser, main, _resolve_env_path
 
 
@@ -64,6 +66,16 @@ default_for_multimodal = true
 
 
 class CliParserTests(unittest.TestCase):
+    def test_version_matches_distribution_without_config(self) -> None:
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        version = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
+        self.assertEqual(version, __version__)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
+            main(["--config", "missing.toml", "--version"])
+        self.assertEqual(0, exit_info.exception.code)
+        self.assertEqual(f"zoterorag {version}", output.getvalue().strip())
+
     def test_api_preflight_and_handoff_never_open_a_second_ledger(self) -> None:
         with workspace_tmpdir("cli-api-") as root:
             config = write_config(root)

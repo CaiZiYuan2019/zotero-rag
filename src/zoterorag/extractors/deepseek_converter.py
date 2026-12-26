@@ -10,10 +10,13 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import unicodedata
 
 from ..normalize.markdown import MARKDOWN_IMAGE_RE
 
-REF = re.compile(r"<｜ref｜>(.*?)<｜/ref｜>\s*<｜box｜>\s*\[\[([-\d.,\s]+)\]\]\s*<｜/box｜>", re.S)
+# A damaged box must not consume the text up to the next valid block.
+REF = re.compile(r"<｜ref｜>([^<>]+)<｜/ref｜>\s*<｜box｜>\s*\[\[([^<>\[\]]+)\]\]\s*<｜/box｜>")
+_LAYOUT_MARKER = re.compile(r"<｜/?(?:ref|box)｜>")
 
 
 def _table_grid(rows: list[list[tuple[str, int, int]]]) -> list[list[str]] | None:
@@ -74,7 +77,9 @@ def html_table_to_md(fragment: str) -> str:
                 text = " ".join("".join(self.cell).splitlines()).strip()
                 self.row.append((text, self.height, self.width))
                 self.in_cell = False
-            elif tag == "tr" and self.row:
+            elif tag == "tr":
+                # Even a row occupied entirely by earlier rowspans advances
+                # the row index. Dropping it shifts cells in the next row.
                 self.rows.append(self.row)
                 self.row = []
 
@@ -89,7 +94,7 @@ def html_table_to_md(fragment: str) -> str:
     p.close()
     if p.row:
         p.rows.append(p.row)
-    if not p.rows:
+    if not any(p.rows):
         return fragment
     rows = _table_grid(p.rows)
     if not rows:
@@ -133,16 +138,55 @@ def strip_tags(s: str) -> str:
     return s.strip()
 
 
-def parse_page(text: str):
+def _verified_text(pdf_page, content: str) -> bool:
+    """A damaged text coordinate can be discarded if the page confirms its entire text."""
+    def normalized(value: str) -> str:
+        # Only join words split at a line break. Keep case, signs, ranges,
+        # exponents and word boundaries, which can change a scientific claim.
+        value = unicodedata.normalize("NFC", value)
+        value = re.sub(r"(?<=[^\W\d_])[-‐\u00ad][ \t]*\r?\n[ \t]*(?=[^\W\d_])", "", value)
+        return " ".join(re.sub(r"[‐‑‒–]", "-", value).split())
+
+    needle = normalized(content)
+    if pdf_page is None or not needle:
+        return False
+    text = normalized(pdf_page.get_text())
+    start = text.find(needle)
+    if start < 0 or text.find(needle, start + 1) >= 0:
+        return False
+    before, after = text[:start], text[start + len(needle):]
+    if (needle[0].isalnum() and before and before[-1].isalnum()) or (
+        needle[-1].isalnum() and after and after[0].isalnum()
+    ):
+        return False
+    if needle[0].isdigit() and re.search(r"(?:[+±−-]\s*|[.,])$", before):
+        return False
+    if needle[-1].isdigit() and re.match(r"(?:[.,]\d|\s*[-−]\s*\d)", after):
+        return False
+    return True
+
+
+def parse_page(text: str, *, pdf_page=None):
     matches = list(REF.finditer(text))
     prefix = text[: matches[0].start()] if matches else text
+    if _LAYOUT_MARKER.search(prefix):
+        raise ValueError("Unparsed DeepSeek layout marker")
     if prefix.strip():
         yield "text", None, prefix.strip()
     for i, match in enumerate(matches):
         label = match[1].strip().lower()
-        box = [float(value) for value in match[2].split(",")]
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         content = text[match.end() : end].strip()
+        if not label or _LAYOUT_MARKER.search(content):
+            raise ValueError("Unparsed DeepSeek layout marker")
+        coords = match[2].split(",")
+        try:
+            box = [float(value) for value in coords]
+        except ValueError:
+            if label == "text" and len(coords) == 4 and _verified_text(pdf_page, content):
+                yield "verified_text_no_box", None, content
+                continue
+            raise ValueError("Invalid DeepSeek OCR layout box") from None
         # Some multi-panel charts contain zero-area placeholder images.
         # Keep an auditable marker instead of invalidating the whole upload.
         if (label == "image" and len(box) == 4 and 0 <= box[0] <= box[2] <= 1000
@@ -187,7 +231,10 @@ def convert_pages(pages: list[dict], doc, source_indices: list[int], out_dir: Pa
         number = original_idx + 1
         figure = 0
         awaiting_caption = False
-        for label, box, content in parse_page(page["text"]):
+        for label, box, content in parse_page(page["text"], pdf_page=doc[idx]):
+            verified_no_box = label == "verified_text_no_box" and box is None
+            if verified_no_box:
+                label = "text"
             content = _document_text(strip_tags(content), set())
             if label == 'image':
                 awaiting_caption = True
@@ -204,6 +251,8 @@ def convert_pages(pages: list[dict], doc, source_indices: list[int], out_dir: Pa
                     markdown.append(paragraph)
                 awaiting_caption = False
             block = {"page_idx": idx, "source_page_idx": original_idx, "type": "text", "label": label}
+            if verified_no_box:
+                block["source"] = "pdf_verified_text_no_bbox"
             if box is not None:
                 block["bbox"] = box
             if label == "image":

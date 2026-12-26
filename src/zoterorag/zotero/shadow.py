@@ -67,42 +67,48 @@ def _digest(path: Path) -> bytes:
 def zotero_read_source(source: Path, *, timeout_seconds: float) -> Iterator[tuple[Path, bool]]:
     """Read committed WAL frames even if Desktop holds an exclusive SQLite lock.
 
-    immutable=1 ignores the WAL. Copy an active database and its WAL together,
-    then let SQLite read the private copy and create its own shared-memory file.
-    Never checkpoint or create sidecars in the user's library.
+    Always read a private copy. A rollback transaction can start just after a
+    check for sidecars, so the live file must never be opened with immutable=1.
+    Include a stable WAL if present and let SQLite rebuild its shared memory.
     """
     wal = source.with_name(source.name + "-wal")
     journal = source.with_name(source.name + "-journal")
-    if not wal.exists():
-        # A live rollback journal must be interpreted by SQLite under a lock.
-        yield source, not journal.exists()
-        return
+
+    def fingerprint():
+        # An active rollback journal can accompany uncommitted pages in the
+        # database file. Wait for completion rather than copying those pages.
+        if journal.exists():
+            # PERSIST leaves an allocated journal with a zeroed header after
+            # commit. TRUNCATE can leave the empty file beside the database.
+            with journal.open("rb") as stream:
+                if any(stream.read(28)):
+                    return None
+        return _digest(source), _digest(wal) if wal.exists() else None
 
     deadline = time.monotonic() + timeout_seconds
     while True:
+        if not source.is_file():
+            raise FileNotFoundError(f"Zotero database not found: {source}")
         with TemporaryDirectory(prefix="zotero-read-") as folder:
             snapshot = Path(folder) / "source.sqlite"
             copy_wal = snapshot.with_name(snapshot.name + "-wal")
             try:
-                before = (_digest(source), _digest(wal))
-                shutil.copyfile(source, snapshot)
-                shutil.copyfile(wal, copy_wal)
-                stable = (
-                    not journal.exists()
-                    and before == (_digest(snapshot), _digest(copy_wal))
-                    and before == (_digest(source), _digest(wal))
-                )
+                before = fingerprint()
+                stable = False
+                if before is not None:
+                    shutil.copyfile(source, snapshot)
+                    if before[1] is not None:
+                        shutil.copyfile(wal, copy_wal)
+                    copied = (_digest(snapshot), _digest(copy_wal) if copy_wal.exists() else None)
+                    stable = before == copied == fingerprint()
             except FileNotFoundError:
                 # A checkpoint can remove or rotate the WAL during capture.
                 stable = False
             if stable:
-                yield snapshot, False
+                yield snapshot, not copy_wal.exists()
                 return
-        if not wal.exists():
-            yield source, False
-            return
         if timeout_seconds > 0 and time.monotonic() >= deadline:
-            raise ShadowCopyTimeout(_timeout_message(timeout_seconds, "WAL"))
+            raise ShadowCopyTimeout(_timeout_message(timeout_seconds, "database or journal"))
         time.sleep(0.05)
 
 

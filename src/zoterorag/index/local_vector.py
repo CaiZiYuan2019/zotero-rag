@@ -26,6 +26,11 @@ class VectorRecord:
     metadata: dict[str, Any] | None = None
 
 
+def require_finite_vector(vector: list[float]) -> None:
+    if not all(map(math.isfinite, vector)):
+        raise ValueError("non-finite vector component")
+
+
 def cosine_similarity(left: list[float], right: list[float]) -> float:
     if len(left) != len(right):
         raise ValueError("vectors must have the same dimension")
@@ -34,7 +39,10 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     right_norm = math.sqrt(sum(b * b for b in right))
     if left_norm == 0 or right_norm == 0:
         return 0.0
-    return dot / (left_norm * right_norm)
+    score = dot / (left_norm * right_norm)
+    if not math.isfinite(score):
+        raise ValueError("non-finite similarity score")
+    return score
 
 
 def strip_stored_version_prefix(*, stored_record_id: str, index_version: str) -> str:
@@ -198,6 +206,7 @@ class LocalVectorStore:
                             raise ValueError(
                                 f"record {record.record_id} has dimension {len(record.vector)}, expected {self.dimension}"
                             )
+                        require_finite_vector(record.vector)
                         # Older local stores use record_id as the primary key. Prefix
                         # non-legacy staged versions so rebuilding the same chunk cannot
                         # overwrite the currently published version before commit.
@@ -434,6 +443,7 @@ class LocalVectorStore:
             raise ValueError(
                 f"query vector has dimension {len(query_vector)}, expected {self.dimension}"
             )
+        require_finite_vector(query_vector)
         active_version = self.active_version()
         if modality is None:
             rows = self.conn.execute(

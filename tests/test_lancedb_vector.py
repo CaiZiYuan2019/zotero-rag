@@ -630,6 +630,66 @@ class LanceDBWriteLockTests(LanceDBStagedDedupeTests):
 
 
 class LanceDBRoundTripTests(unittest.TestCase):
+    def test_nonfinite_active_row_can_be_replaced_but_not_carried_forward(self) -> None:
+        try:
+            import lancedb  # noqa: F401
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("optional LanceDB dependencies are not installed")
+        with workspace_tmpdir("lance-repair-") as tmpdir:
+            store = LanceDBVectorStore(tmpdir / "vectors", "p", 3)
+            self.addCleanup(clear_lancedb_cache)
+            good = VectorRecord("r", "a", "c", [1., 0., 0.], "kept")
+            store.stage_and_publish([good], index_version="old")
+            table = store._db.open_table("vectors_old")
+            row = table.to_arrow().to_pylist()[0]
+            row.update(document_id="b", record_id="old:s", vector_f64=[float("inf"), 1., 0.])
+            table.add(pa.Table.from_pylist([row], schema=table.schema))
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                store.stage_and_publish([], index_version="rejected")
+            self.assertEqual(store.active_version(), "old")
+            replacement = VectorRecord("s", "b", "c2", [0., 1., 0.], "fixed")
+            self.assertEqual(store.stage_and_publish(
+                [replacement], index_version="fixed", exclude_document_ids=["b"],
+            ), (1, 1, {"documents": 2, "chunks": 2}))
+            self.assertEqual([r["text"] for r in store.search(replacement.vector)], ["fixed", "kept"])
+            store.close()
+
+    def test_empty_first_batch_is_verifiable_and_nonfinite_cannot_replace_it(self) -> None:
+        try:
+            import lancedb  # noqa: F401
+        except ImportError:
+            self.skipTest("optional LanceDB dependencies are not installed")
+        from zoterorag.index.verification import _verify_lancedb_store
+
+        with workspace_tmpdir("lance-empty-") as tmpdir:
+            path = tmpdir / "vectors"
+            store = LanceDBVectorStore(path, "p", 3)
+            self.addCleanup(clear_lancedb_cache)
+            self.assertEqual(store.stage_and_publish([], index_version="empty"),
+                             (0, 0, {"documents": 0, "chunks": 0}))
+            self.assertEqual(_verify_lancedb_store(
+                path=path, profile_name="p", expected_dimension=3, active_version="empty",
+                registered_documents=0, registered_chunks=0,
+            ), (0, 0, 0, []))
+            self.assertEqual([], store.search([1., 0., 0.]))
+            good = VectorRecord("r", "d", "c", [1., 0., 0.], "first")
+            store.stage_and_publish([good], index_version="valid")
+            for bad in (float("nan"), float("inf"), -float("inf")):
+                vector = [1., bad, 0.]
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    store.stage_and_publish([VectorRecord("r", "d", "c", vector, "bad")],
+                                            index_version="broken", exclude_document_ids=["d"])
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    store.search(vector)
+                self.assertEqual("valid", store.active_version())
+                self.assertEqual("first", store.search(good.vector)[0]["text"])
+            self.assertEqual((0, 0, {"documents": 0, "chunks": 0}), store.stage_and_publish(
+                [], index_version="removed", exclude_document_ids=["d"],
+            ))
+            self.assertEqual([], store.search(good.vector))
+            store.close()
+
     def test_exact_ranking_and_carry_forward_from_legacy(self) -> None:
         try:
             import lancedb  # noqa: F401

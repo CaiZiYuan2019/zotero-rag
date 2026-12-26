@@ -43,12 +43,14 @@ class QueryPlan:
     exclude: list[str] = field(default_factory=list)
     terms: list[str] = field(default_factory=list)
     match_mode: str = "all"
+    must_prefixes: list[str] = field(default_factory=list)
+    exclude_prefixes: list[str] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:
         # Excludes alone cannot form a valid MATCH; only positive clauses make
         # a plan searchable.
-        return not (self.phrases or self.prefixes or self.must or self.terms)
+        return not (self.phrases or self.prefixes or self.must or self.must_prefixes or self.terms)
 
 
 def parse_query(
@@ -65,6 +67,8 @@ def parse_query(
     prefixes: list[str] = []
     must: list[str] = []
     exclude: list[str] = []
+    must_prefixes: list[str] = []
+    exclude_prefixes: list[str] = []
     terms: list[str] = []
 
     for raw in _TOKEN_RE.findall(query or ""):
@@ -89,11 +93,11 @@ def parse_query(
         if not word:
             continue
         if sign == "-":
-            exclude.append(word)
+            (exclude_prefixes if is_prefix else exclude).append(word)
             continue
         if sign == "+":
             # Explicit must-terms are kept even if they are stopwords.
-            (prefixes if is_prefix else must).append(word)
+            (must_prefixes if is_prefix else must).append(word)
             continue
         if is_prefix:
             prefixes.append(word)
@@ -107,6 +111,8 @@ def parse_query(
         prefixes=prefixes,
         must=must,
         exclude=exclude,
+        must_prefixes=must_prefixes,
+        exclude_prefixes=exclude_prefixes,
         terms=terms,
         match_mode=match_mode,
     )
@@ -128,14 +134,18 @@ def build_fts_query(plan: QueryPlan) -> str:
     joiner = " AND " if plan.match_mode == "all" else " OR "
     expr = joiner.join(positives) if positives else ""
 
-    must_clause = " AND ".join(_quote(m) for m in plan.must)
+    required = [_quote(m) for m in plan.must]
+    required.extend(f"{_quote(m)}*" for m in plan.must_prefixes)
+    must_clause = " AND ".join(required)
     if must_clause:
         expr = f"({expr}) AND {must_clause}" if expr else must_clause
 
-    if plan.exclude and expr:
+    excluded = [_quote(term) for term in plan.exclude]
+    excluded.extend(f"{_quote(term)}*" for term in plan.exclude_prefixes)
+    if excluded and expr:
         # FTS5 binds NOT more tightly than OR. Exclusions apply to every
         # positive branch, including when match_mode is "any".
-        expr = f"({expr})" + "".join(f" NOT {_quote(term)}" for term in plan.exclude)
+        expr = f"({expr})" + "".join(f" NOT {term}" for term in excluded)
     return expr
 
 
@@ -148,6 +158,7 @@ def scoring_terms(plan: QueryPlan) -> list[str]:
     terms.extend(plan.prefixes)
     terms.extend(plan.terms)
     terms.extend(plan.must)
+    terms.extend(plan.must_prefixes)
     # Preserve order while de-duplicating.
     seen: set[str] = set()
     unique: list[str] = []

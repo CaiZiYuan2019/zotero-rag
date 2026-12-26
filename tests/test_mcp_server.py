@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from zoterorag import __version__
+
 mcp = pytest.importorskip("mcp")
 
 pytestmark = pytest.mark.anyio
@@ -58,6 +60,7 @@ async def server(request, anyio_backend, tmp_path_factory):
 async def test_mcp_initialize(server):
     _, initialized = server
     assert initialized.serverInfo.name == "zoterorag"
+    assert initialized.serverInfo.version == __version__
 
 
 async def test_cli_leaves_runtime_ownership_to_stdio_server(monkeypatch):

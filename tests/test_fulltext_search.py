@@ -9,6 +9,33 @@ from zoterorag.search import fulltext_search
 
 
 class FulltextSearchTests(unittest.TestCase):
+    def test_signed_prefixes_restrict_every_branch_in_fts_and_fallback(self) -> None:
+        ledger = StateLedger(":memory:")
+        self.addCleanup(ledger.close)
+        texts = ["alpha beta", "alpha alphabet", "delta beta gamma", "delta betamax", "beta"]
+        ledger.replace_document_chunks("DOC", [
+            dict(chunk_id=str(i), chunk_type="text", chunk_index=i, text=text)
+            for i, text in enumerate(texts)
+        ])
+        for terms in ("alpha delta", "lpha elta"):
+            hits = fulltext_search(ledger, f"{terms} +bet* -gam*", match_mode="any")
+            self.assertEqual({"alpha beta", "delta betamax"}, {hit["text"] for hit in hits})
+            hits = fulltext_search(ledger, f"{terms} -bet*", match_mode="any")
+            self.assertEqual(["alpha alphabet"], [hit["text"] for hit in hits])
+        self.assertEqual([], fulltext_search(ledger, "+bet* -bet*"))
+        self.assertEqual(4, len(fulltext_search(ledger, "+bet*")))
+
+    def test_fallback_cannot_reintroduce_excluded_hyphenated_or_accented_prefixes(self) -> None:
+        ledger = StateLedger(":memory:")
+        self.addCleanup(ledger.close)
+        ledger.replace_document_chunks("DOC", [
+            dict(chunk_id="1", chunk_type="text", chunk_index=0, text="alpha TNF alpha café")
+        ])
+        for prefix in ("TNF-a*", "cafe*"):
+            for word in ("alpha", "lpha"):
+                self.assertEqual([], fulltext_search(ledger, f"{word} -{prefix}"))
+                self.assertEqual(1, len(fulltext_search(ledger, f"{word} +{prefix}")))
+
     def test_exclusions_apply_to_all_alternatives_and_substring_fallback(self) -> None:
         ledger = StateLedger(":memory:")
         self.addCleanup(ledger.close)

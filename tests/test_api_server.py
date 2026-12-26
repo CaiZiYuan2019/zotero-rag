@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._support import workspace_tmpdir
+from zoterorag import __version__
 from zoterorag.api.app import _find_project_root, _resolve_env_path, create_app
 from zoterorag.api.server import validate_serve_access
 from zoterorag.config import AppConfig, PathsConfig, ServerConfig
@@ -153,6 +154,11 @@ class ApiProfileResolutionTests(unittest.TestCase):
             encoding="utf-8",
         )
         return config_path
+
+    def test_api_version_matches_package(self) -> None:
+        with workspace_tmpdir("api-version-") as tmpdir:
+            app = create_app(self._create_config(tmpdir))
+            self.assertEqual(__version__, app.openapi()["info"]["version"])
 
     def test_unknown_profile_returns_404(self) -> None:
         with workspace_tmpdir("api-profile-") as tmpdir:

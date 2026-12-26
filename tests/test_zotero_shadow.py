@@ -181,6 +181,72 @@ def build_minimal_zotero_db(path: Path) -> None:
 
 
 class ZoteroShadowTests(unittest.TestCase):
+    def test_writer_starting_after_capture_cannot_leak_rolled_back_pages(self) -> None:
+        with workspace_tmpdir("zotero-rollback-") as root:
+            source, target = root / "library.sqlite", root / "shadow.sqlite"
+            writer = sqlite3.connect(source)
+            self.addCleanup(writer.close)
+            writer.execute("PRAGMA journal_mode=DELETE")
+            writer.execute("PRAGMA cache_size=2")
+            writer.execute("CREATE TABLE items(value TEXT)")
+            writer.executemany("INSERT INTO items VALUES (?)", [("A" * 4000,)] * 40)
+            writer.commit()
+            original = shadow_module._backup_readonly_source
+
+            def start_transaction(path, tmp, **kwargs):
+                writer.execute("UPDATE items SET value=?", ("B" * 4000,))
+                try:
+                    original(path, tmp, **kwargs)
+                finally:
+                    writer.rollback()
+
+            with patch.object(shadow_module, "_backup_readonly_source", side_effect=start_transaction):
+                create_shadow_copy(source, target)
+            writer.close()
+            copy = sqlite3.connect(target)
+            try:
+                self.assertEqual(40, copy.execute("SELECT count(*) FROM items WHERE value LIKE 'A%'").fetchone()[0])
+            finally:
+                copy.close()
+
+    def test_idle_persistent_journal_allows_committed_snapshot(self) -> None:
+        with workspace_tmpdir("zotero-persist-") as root:
+            source, target = root / "library.sqlite", root / "shadow.sqlite"
+            build_minimal_zotero_db(source)
+            writer = sqlite3.connect(source)
+            try:
+                writer.execute("PRAGMA journal_mode=PERSIST")
+                writer.execute("UPDATE itemAttachments SET path='storage:final.pdf'")
+                writer.commit()
+                journal = Path(str(source) + "-journal")
+                self.assertGreater(journal.stat().st_size, 0)
+                before = journal.read_bytes()
+                create_shadow_copy(source, target, timeout_seconds=0.5)
+                self.assertEqual(before, journal.read_bytes())
+                reader = ZoteroShadow(target)
+                try:
+                    self.assertEqual("storage:final.pdf", reader.list_attachments()[0].relative_path)
+                finally:
+                    reader.close()
+            finally:
+                writer.close()
+
+    def test_rollback_journal_during_copy_prevents_publication(self) -> None:
+        with workspace_tmpdir("zotero-journal-") as root:
+            source, target = root / "library.sqlite", root / "shadow.sqlite"
+            build_minimal_zotero_db(source)
+            target.write_bytes(b"previous")
+            copyfile = shadow_module.shutil.copyfile
+
+            def begin_write(path, tmp):
+                copyfile(path, tmp)
+                Path(str(source) + "-journal").write_bytes(b"active")
+
+            with patch.object(shadow_module.shutil, "copyfile", side_effect=begin_write):
+                with self.assertRaises(shadow_module.ShadowCopyTimeout):
+                    create_shadow_copy(source, target, timeout_seconds=0.01)
+            self.assertEqual(b"previous", target.read_bytes())
+
     def test_live_wal_preserves_commits_and_excludes_trashed_parents(self) -> None:
         with workspace_tmpdir("zotero-live-") as root:
             source = root / "desktop.sqlite"

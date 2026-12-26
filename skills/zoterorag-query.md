@@ -1,5 +1,7 @@
 # ZoteroRAG 本地文献查询 Skill
 
+可直接安装的 [ZoteroRAG Research](zoterorag-research/SKILL.md) 将本地检索与 Zotero MCP 分开。需要写只读 SQL、按条件批量查 Markdown 或精简返回时，见[本地检索示例](zoterorag-research/references/local-retrieval.md)。本文保留 CLI 查询和报告归档细则。
+
 ## 描述
 
 使用项目内 `.conda` 环境中的 `zoterorag` CLI，对当前已建库的 ZoteroRAG 文献库进行多维度检索（元数据 / 集合分区 / 全文 / 向量），回答问题或按需生成可存档的 Markdown 报告。
@@ -14,8 +16,8 @@
 
 ## 前置条件
 
-1. 当前工作目录为 ZoteroRAG 项目根目录（如 `E:/ZoteroRAG`）。
-2. 项目内已存在 `.conda` 独立环境，且 `zoterorag` 可执行文件位于 `.conda/Scripts/zoterorag.exe`（也可用 `python -m zoterorag.cli`）。
+1. 下列相对路径示例从项目根目录运行。在其他工作区可用绝对路径指定 Python 和 `--config`，无需改变调用者目录。
+2. 项目内已存在 `.conda` 独立环境，且 `zoterorag` 可执行文件位于 `.conda/Scripts/zoterorag.exe`（也可用 `python -m zoterorag`）。
 3. 向量库已完成建库（`zoterorag status` 中 `vector_indexes` 状态为 ready）——仅向量检索需要；元数据/全文/集合检索不需要 embedding。
 4. 默认文本向量 profile 为 `qwen3vl_cloud_2560_text`（查询前可通过 `zoterorag models list` 确认）。
 5. 作者、集合、DOI 等过滤依赖已复制到台账的书目字段。字段缺失时记录缺口。
