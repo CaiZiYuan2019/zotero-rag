@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .roles import looks_bilingual
 from .shadow import ZoteroAttachment
 
 
@@ -165,6 +166,8 @@ def classify_attachment(
         if part
     )
     strong, weak = translation_reasons(marker_text)
+    if not strong and looks_bilingual(attachment.relative_path):
+        strong.append("translation_marker:bilingual_filename")
     reasons.extend(strong)
     reasons.extend(weak)
 

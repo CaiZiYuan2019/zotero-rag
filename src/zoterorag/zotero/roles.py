@@ -18,7 +18,9 @@ def looks_bilingual(name: str | None) -> bool:
     # role confirmation for the translation plugin's suffix, not e.g. 'residual.pdf'.
     return bool(
         re.search(
-            r"(?:^|[_ .:\-])dual(?:\s*\(\d+\))?\.pdf$|双语|中英对照", name or "", re.I
+            r"(?:^|[_ .:\-])dual(?:[_ .\-]deepseek)?(?:\s*\(\d+\))?\.pdf$|双语|中英对照",
+            name or "",
+            re.I,
         )
     )
 

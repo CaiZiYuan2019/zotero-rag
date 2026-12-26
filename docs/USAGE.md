@@ -339,7 +339,8 @@ zoterorag scan --limit 10
 | `excluded_manual` | 人工排除 | 不参与建库 |
 
 **翻译 PDF 自动检测规则：**
-- 强信号（文件名匹配）：`_zh-CN_dual.pdf`, `dual.pdf`, `_dual`, `双语`, `中英对照`, `Scholaread`
+- 强信号包括 `_zh-CN_dual.pdf`、`_dual_DeepSeek.pdf`、`_dual (2).pdf`、`双语`、`中英对照` 和 `Scholaread`。扫描和正文入库前都会检查常见双语文件名。旧账本中的人工纳入决定仍需通过角色检查。
+- 逐段对照版可能没有翻译后缀。同一条目有多份 PDF 时抽查页面，确认是双语件后用 `reading role --attachment-key <DUAL_KEY> --role bilingual` 保护它。页序不一致时省略原版配对键，批注仍可跳回阅读件自身。
 - 弱信号：`Immersive`, `沉浸式`（不单独触发排除，仅标记）
 - 同一条目有普通 PDF + 双语 PDF：默认普通 PDF 建库，双语 PDF 进入 review
 - 只有双语 PDF 时，可刷新和检索阅读记录，待原版到位后再入正文。确认 `bilingual` 后，即使人工审核为纳入也会被阻止。
@@ -480,7 +481,9 @@ zoterorag jobs show <JOB_ID>
 
 开启 `split_large_pdfs` 时，DeepSeek 默认整件上传，超过 `deepseek_pages_per_request`（默认 1,000 页）或 100 MiB 时按实际子文件体积拆分。MinerU 仍使用 `max_pages_per_extraction`（默认 200 页）。每片独立记录任务。`ingest resume <JOB_ID> --execute` 沿用已保存的分片边界，复用已完成分片。全部就绪后按原页序合并与标准化。
 
-**Embedding 去重：** 通过 batch hash（profile hash + document ID + chunk hashes）检测已完成的 embedding batch，命中时返回 `reused_existing=true`，完全不调用 API。
+**表格验收**　将原 PDF 中带合并单元格的表与 `document.md`、`chunks.jsonl` 对照。DeepSeek 转换时把跨行标签带到每个数据行，跨列单元格保留空位。切块后检查续块的表头、组名、数值与页码。异常或冲突的合并标记保留原 HTML，需核对原页。已有 Markdown 不会随代码更新自动变化。原始响应完整时可以[离线重放](ZOTERO_READING_RECORDS.md#72-缓存可以先离线验证)，重放目录不会自动替换账本或向量。
+
+**Embedding 去重**　标准流程按文档和模型配置核对批次及当前索引。已完成且匹配时返回 `reused_existing=true`。正文改动后，即使块数相同也应核对富布局批次，可能需要重新调用该文档的嵌入服务。
 
 ### 4.5 从已有解析结果重建向量库
 
@@ -936,13 +939,16 @@ curl -X POST http://127.0.0.1:8765/ingest/start \
 
 ### 8.1 创建备份
 
+`backup create` 只覆盖当前配置的 ZoteroRAG 运行时。`full` 包含影子库、账本、配置、OCR 缓存、标准化产物、嵌入缓存及向量库。Zotero 源库、`storage` 和项目 `.env` 需另行管理。重建前先停掉写入任务，另存 Zotero 数据目录并检查链接附件。若旧账本尚未升级，先在打开新版 CLI 之前备份，因为初始化可改变账本结构。复制活动 SQLite 时应获得包含已提交 WAL 内容的一致快照。
+
+`--out` 的相对路径以配置的 `<data_dir>/backups/` 为根。以下 `.` 直接使用该目录。
+
 ```bash
 # 快照备份（配置、state.sqlite、规则、manifest信息）
-# 备份目录必须位于配置的备份根目录 data/backups/ 下
-zoterorag backup create --mode snapshot --out data/backups/
+zoterorag backup create --mode snapshot --out .
 
-# 全量备份（快照 + MinerU缓存 + 标准化产物 + embedding缓存 + 向量库）
-zoterorag backup create --mode full --out data/backups/
+# 当前 RAG 运行时全量备份
+zoterorag backup create --mode full --out .
 ```
 
 ### 8.2 管理与恢复
@@ -951,17 +957,17 @@ zoterorag backup create --mode full --out data/backups/
 # 列出备份
 zoterorag backup list
 
-# 校验备份完整性
-zoterorag backup verify --backup <BACKUP_ID>
+# 使用创建结果中的 manifest_path 校验完整性
+zoterorag backup verify <MANIFEST_PATH>
 
 # 查看恢复计划（不执行）
-zoterorag backup restore --backup <BACKUP_ID>
+zoterorag backup restore <BACKUP_ID> --pre-restore-out .
 
 # 执行恢复（自动创建 pre-restore 快照）
-zoterorag backup restore --backup <BACKUP_ID> --confirm
+zoterorag backup restore <BACKUP_ID> --pre-restore-out . --confirm
 ```
 
-**恢复保障：** 恢复前自动创建当前状态的 pre-restore snapshot，可回滚。
+恢复前自动创建的 `snapshot` 不含向量库和原文缓存。需要完整回退时先单独保留当前运行时。恢复命令只识别项目内置的 `backup_manifest.json` 格式，不会自动还原配置或 Zotero 数据目录。另存的 ZIP 应按各自清单校验并解压到空目录，先验证再切换。
 
 ---
 
@@ -1061,7 +1067,7 @@ zoterorag vectors verify --profile qwen3vl_cloud_2560_text
 zoterorag vectors verify --profile qwen3vl_cloud_2560_multimodal
 
 # 11. 备份
-zoterorag backup create --mode full --out data/backups/
+zoterorag backup create --mode full --out .
 ```
 
 ### 10.2 日常增量更新

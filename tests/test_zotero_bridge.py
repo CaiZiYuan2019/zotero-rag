@@ -22,11 +22,11 @@ from zoterorag.pipeline.ingest import (
     resume_ingest_job,
     start_ingest_job,
 )
-from zoterorag.zotero import agent
+from zoterorag.zotero import ZoteroAttachment, agent, classify_attachment
 from zoterorag.zotero.local_api import LocalZotero
 from zoterorag.zotero.preflight import check_parent
 from zoterorag.zotero.reading import refresh, search_records
-from zoterorag.zotero.roles import require_body_source, set_pdf_role
+from zoterorag.zotero.roles import looks_bilingual, pdf_block_reason, require_body_source, set_pdf_role
 
 
 def make_pdf(path, pages=4, text="Unique selection. Another word. Another word."):
@@ -36,6 +36,19 @@ def make_pdf(path, pages=4, text="Unique selection. Another word. Another word."
         for _ in range(pages):
             doc.new_page().insert_text((40, 80), text)
         path.write_bytes(doc.tobytes())
+
+
+def test_translator_suffix_triggers_review_and_protects_old_includes(tmp_path):
+    filename = "paper_dual_DeepSeek.pdf"
+    make_pdf(tmp_path / DUAL / filename)
+    pdf = ZoteroAttachment(PARENT, DUAL, "application/pdf", "storage:" + filename, "Paper", None, None, None)
+    assert classify_attachment(pdf, tmp_path).classification == "needs_review"
+    manual = classify_attachment(pdf, tmp_path, {DUAL: {"decision": "include"}})
+    assert manual.classification == "included_manual"
+    assert pdf_block_reason(manual.to_record()) == "confirm_possible_bilingual"
+    assert looks_bilingual("paper_DUAL_deepseek (2).PDF")
+    for original in ("residual.pdf", "individual_deepseek.pdf", "dual task.pdf", "deepseek.pdf"):
+        assert not looks_bilingual(original)
 
 
 def attachment(path, parent=PARENT):

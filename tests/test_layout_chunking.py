@@ -84,6 +84,37 @@ def test_grouped_tables_keep_names_and_four_row_limit():
     assert all(c["metadata"]["page_start"] == 1 for c in pieces)
 
 
+def test_body_rowspan_repeats_labels_across_table_chunks():
+    text = html_table_to_md(
+        '<table><tr><th>Group</th><th>Profile</th><th>Count</th></tr>'
+        '<tr><td rowspan="2">I</td><td>Alpha</td><td>15</td></tr>'
+        '<tr><td>Beta</td><td>22</td></tr>'
+        '<tr><td rowspan="3">II</td><td>Alpha</td><td>30</td></tr>'
+        '<tr><td>Beta</td><td>48</td></tr>'
+        '<tr><td>Gamma</td><td>51</td></tr></table>'
+    )
+    a, b = cut([block(text, label="table")])
+    assert "| I | Beta | 22 |" in a["text"]
+    assert "| II | Beta | 48 |" in a["text"]
+    assert b["text"].splitlines() == [
+        "| Group | Profile | Count |", "| --- | --- | --- |", "| II | Gamma | 51 |"
+    ]
+
+
+def test_interior_spans_keep_column_positions_without_duplicating_data():
+    text = html_table_to_md(
+        '<table><tr><td>A</td><td>B</td><td>C</td><td>D</td></tr>'
+        '<tr><td>1</td><td rowspan="2">same</td><td colspan="2">combined</td></tr>'
+        '<tr><td>2</td><td>left<br/>value</td><td>right</td></tr></table>'
+    )
+    assert text.splitlines()[2:] == [
+        "| 1 | same | combined |  |", "| 2 | same | left value | right |"
+    ]
+    for bad in ('colspan="999999999"', 'rowspan="0"', 'rowspan="many"'):
+        malformed = f"<table><tr><td {bad}>keep</td></tr></table>"
+        assert html_table_to_md(malformed) == malformed
+
+
 def test_unbroken_block_and_long_table_do_not_lose_characters():
     text = "X" * 1567
     chunks = cut([block(text)], overlap=0)

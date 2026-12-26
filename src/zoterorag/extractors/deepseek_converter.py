@@ -16,26 +16,63 @@ from ..normalize.markdown import MARKDOWN_IMAGE_RE
 REF = re.compile(r"<｜ref｜>(.*?)<｜/ref｜>\s*<｜box｜>\s*\[\[([-\d.,\s]+)\]\]\s*<｜/box｜>", re.S)
 
 
+def _table_grid(rows: list[list[tuple[str, int, int]]]) -> list[list[str]] | None:
+    """Place each OCR cell in its HTML column before splitting the Markdown."""
+    # Carry the group label into every spanned row, including rows that may
+    # end up in a different chunk. Reserve extra colspan slots without
+    # inventing additional measurements. Keep ambiguous HTML intact.
+    occupied: dict[int, tuple[int, str]] = {}
+    grid = []
+    width = 0
+    for index, row in enumerate(rows):
+        occupied = {i: cell for i, cell in occupied.items() if cell[0] > index}
+        column = 0
+        for text, height, span in row:
+            while column in occupied:
+                column += 1
+            if not height or not span or column + span > 1024:
+                return None
+            for offset in range(span):
+                if column + offset in occupied:
+                    return None
+                occupied[column + offset] = (index + height, text if offset == 0 else "")
+            column += span
+        width = max(width, max(occupied, default=-1) + 1)
+        if width * len(rows) > 250_000:
+            return None
+        grid.append([occupied[i][1] if i in occupied else "" for i in range(width)])
+    for row in grid:
+        row.extend([""] * (width - len(row)))
+    return grid
+
+
 def html_table_to_md(fragment: str) -> str:
     class P(HTMLParser):
         def __init__(self):
             super().__init__()
             self.rows, self.row, self.cell, self.in_cell = [], [], [], False
             self.preamble = []
-            self.first_spans = []
+            self.height = self.width = 1
 
         def handle_starttag(self, tag, attrs):
             if tag == "tr":
                 self.row = []
             elif tag in ("td", "th"):
                 self.in_cell, self.cell = True, []
-                if not self.rows:
-                    values = dict(attrs)
-                    self.first_spans.append((values.get("rowspan", "1"), values.get("colspan", "1")))
+                values = dict(attrs)
+
+                def span(name):
+                    raw = (values.get(name, "1") or "").strip()
+                    return int(raw) if re.fullmatch(r"[1-9][0-9]{0,2}", raw) else 0
+
+                self.height, self.width = span("rowspan"), span("colspan")
+            elif tag == "br" and self.in_cell:
+                self.cell.append(" ")
 
         def handle_endtag(self, tag):
             if tag in ("td", "th") and self.in_cell:
-                self.row.append("".join(self.cell).strip())
+                text = " ".join("".join(self.cell).splitlines()).strip()
+                self.row.append((text, self.height, self.width))
                 self.in_cell = False
             elif tag == "tr" and self.row:
                 self.rows.append(self.row)
@@ -49,25 +86,31 @@ def html_table_to_md(fragment: str) -> str:
 
     p = P()
     p.feed(fragment)
+    p.close()
     if p.row:
         p.rows.append(p.row)
     if not p.rows:
         return fragment
+    rows = _table_grid(p.rows)
+    if not rows:
+        return fragment
+    width = len(rows[0])
     # A grouped two-row header must preserve the model names in every split.
-    spans = p.first_spans
-    if (len(p.rows) >= 3 and len(spans) == len(p.rows[0])
-            and any(height == "2" for height, _ in spans)
-            and any(width != "1" for _, width in spans)
-            and all(height in ("1", "2") and width and re.fullmatch(r"[1-9][0-9]{0,2}", width)
-                    for height, width in spans)):
-        children = iter(p.rows[1])
-        if (sum(int(w) for h, w in spans if h == "1") == len(p.rows[1])
-                and sum(int(w) for _, w in spans) == max(map(len, p.rows[2:]))):
-            header = [name if h == "2" else f"{name} / {next(children)}"
-                      for name, (h, w) in zip(p.rows[0], spans) for _ in range(int(w))]
-            p.rows[:2] = [header]
-    width = max(len(r) for r in p.rows)
-    rows = [r + [""] * (width - len(r)) for r in p.rows]
+    header = p.rows[0]
+    if (
+        len(rows) >= 3
+        and any(h == 2 for _, h, _ in header)
+        and any(w > 1 for _, _, w in header)
+        and all(h in (1, 2) for _, h, _ in header)
+        and sum(w for _, _, w in header) == width
+        and sum(w for _, h, w in header if h == 1) == len(p.rows[1])
+        and all(h == w == 1 for _, h, w in p.rows[1])
+    ):
+        children = iter(text for text, _, _ in p.rows[1])
+        rows[:2] = [[
+            name if height == 2 else f"{name} / {next(children)}"
+            for name, height, span in header for _ in range(span)
+        ]]
 
     def esc(cell):
         return cell.replace("|", "\\|")
