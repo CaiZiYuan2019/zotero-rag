@@ -1771,6 +1771,43 @@ class ConcurrentHarvestTests(unittest.TestCase):
                 self.assertEqual(["batch-1-2", "batch-3-4", "batch-5-5"],
                                  [line for line in merged.splitlines() if line.startswith("batch-")])
 
+    def test_deepseek_resume_validates_and_reuses_variable_page_ranges(self) -> None:
+        class SegmentProvider(OrderingRecordingProvider):
+            name = "deepseek"
+
+            def download(self, external_job_id, output_dir, **kwargs):
+                artifact = super().download(external_job_id, output_dir, **kwargs)
+                (artifact.artifact_dir / "full.md").write_text(external_job_id + "\n", encoding="utf-8")
+                return artifact
+
+        with workspace_tmpdir("ingest-variable-split-") as root, patch(
+            "zoterorag.pipeline.ingest.get_pdf_page_count", return_value=5
+        ), closing(StateLedger(root / "state.sqlite")) as ledger:
+            seed_profiles(ledger)
+            key = "ATT_VARIABLE"
+            ledger.upsert_attachments([build_attachment_with_file(root, key, title="Five pages")])
+            provider = SegmentProvider()
+            manager = ExtractionManager(ledger=ledger, cache_dir=root / "cache", provider=provider)
+            options = dict(
+                zotero_key=key, include_multimodal=False, execute=True, extract_manager=manager,
+                extract_config=ExtractConfig(deepseek_pages_per_request=2), extract_cache_dir=root / "cache",
+                normalized_dir=root / "normalized", vector_store_dir=root / "vectors",
+            )
+            saved = dict(segment_size=1000, segment_counts=[1, 3], ocr_provider="deepseek")
+            ledger.checkpoint(key, "extract", "running", saved)
+            invalid = start_ingest_job(ledger, **options)
+            self.assertEqual("completed_with_errors", invalid["job"]["status"])
+            self.assertIn("invalid saved page plan", str(invalid["failed"]))
+            self.assertEqual([], provider.events)
+            saved["segment_counts"] = [1, 3, 1]
+            ledger.checkpoint(key, "extract", "running", saved)
+            job = start_ingest_job(ledger, **options)
+            self.assertEqual("completed", job["job"]["status"])
+            done = ledger.get_checkpoint(key, "extract")["payload"]
+            self.assertEqual([1, 3, 1], done["segment_counts"])
+            pages = [ledger.get_extract_job(job_id=k)["selected_pages"] for k in done["segment_job_ids"]]
+            self.assertEqual(["1-1", "2-4", "5-5"], pages)
+
     def test_harvest_manual_review_with_stale_poll_stage(self) -> None:
         result = ExtractionResult(job={"state": "failed_manual_review", "local_stage": "poll",
                                        "external_job_id": "batch", "job_id": "segment"}, cache_hit=True)

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..db import StateLedger
+from ..zotero.roles import require_body_source
 from ..index.local_vector import open_vector_store, VectorRecord
 from ..search.identity import document_identities
 from ..search.results import SearchResult, ensure_rerank_disabled, sanitize_results_for_consumer
@@ -127,6 +128,7 @@ def stage_indexed_document(
     artifact = ledger.get_normalized_artifact(document_id)
     if artifact is None:
         raise KeyError(f"normalized artifact not found: {document_id}")
+    require_body_source(ledger, artifact.get("attachment_key") or document_id)
 
     profile_modality = str(profile["modality"])
     profile_hash = embedding_profile_hash(profile)
@@ -138,6 +140,7 @@ def stage_indexed_document(
         document_id=document_id,
         chunk_type=chunk_type,
         inputs=inputs,
+        chunks=chunks,
     )
     vector_path = vector_path_for_profile(vector_store_dir, profile_name, backend=vector_backend)
 
@@ -589,6 +592,9 @@ def search_vector_index(
     query_image_path: str | None = None,
     query_image_base64: str | None = None,
     query_image_mime_type: str | None = None,
+    collapse_figures: bool = False,
+    distinct_documents: bool = False,
+    document_id: str | None = None,
     provider: EmbeddingProvider | None = None,
     vector_backend: str | None = None,
     allow_stub_provider: bool = False,
@@ -650,7 +656,11 @@ def search_vector_index(
     artifacts = {}
     results = []
     hits = zip(raw_results, (identities[key] for key in document_ids))
-    for row, identity in select_hits(ledger, hits, top_k, include_duplicate_sources):
+    if document_id is not None:
+        # Scope by canonical document before deduplication and the top-k limit.
+        hits = ((row, item) for row, item in hits if item.document_id == document_id)
+    for row, identity in select_hits(ledger, hits, top_k, include_duplicate_sources,
+                                     collapse_figures=collapse_figures, distinct_documents=distinct_documents):
         if row["modality"] == "image" and identity.document_id not in artifacts:
             artifacts[identity.document_id] = ledger.get_normalized_artifact(identity.document_id)
         result = search_result_from_vector_row(row, artifact=artifacts.get(identity.document_id))
@@ -666,6 +676,7 @@ def search_vector_index(
 
 def embedding_input_for_chunk(chunk: dict[str, Any], artifact: dict[str, Any], role: str) -> EmbeddingInput:
     metadata = chunk.get("metadata", {})
+    text = chunk.get("text", "")
     image_path = None
     if chunk["chunk_type"] == "image":
         image_path = metadata.get("image_embedding_path")
@@ -681,9 +692,14 @@ def embedding_input_for_chunk(chunk: dict[str, Any], artifact: dict[str, Any], r
             raise ValueError(
                 f"image chunk {chunk['chunk_id']} path resolves outside artifact directory: {image_path}"
             )
+        if text and metadata.get("image_context") == "title-section" and role == "document":
+            title = metadata.get("title") or ""
+            heading = (chunk.get("heading_path") or [""])[-1].split("\n")[-1].lstrip("# ").strip()[:140]
+            context = [s for s in dict.fromkeys((title, heading)) if s and s not in text]
+            text = "\n".join([*context, text])
     return EmbeddingInput(
         input_id=chunk["chunk_id"],
-        text=chunk.get("text", ""),
+        text=text,
         image_path=image_path,
         role=role,
     )
@@ -697,12 +713,36 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
+def expected_layout_batch(
+    ledger: StateLedger, artifact: dict[str, Any], profile: dict[str, Any],
+    *, chunks: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Check rich input identity without invalidating existing Markdown indexes."""
+    policy = (artifact.get("payload") or {}).get("chunk_policy") or {}
+    if policy.get("name") != "deepseek-layout-v2":
+        return None
+    chunk_type = "text" if profile["modality"] == "text" else "image"
+    if chunks is None:
+        chunks = ledger.list_chunks(artifact["document_id"], chunk_type=chunk_type)
+    try:
+        inputs = [embedding_input_for_chunk(chunk, artifact, role="document") for chunk in chunks]
+    except ValueError:
+        # Execution reports the precise crop error. A plan must never mark
+        # these missing inputs as already indexed.
+        return "unavailable"
+    return embedding_batch_hash(
+        profile_hash=embedding_profile_hash(profile), document_id=artifact["document_id"],
+        chunk_type=chunk_type, inputs=inputs, chunks=chunks,
+    )
+
+
 def embedding_batch_hash(
     *,
     profile_hash: str,
     document_id: str,
     chunk_type: str,
     inputs: list[EmbeddingInput],
+    chunks: list[dict[str, Any]] | None = None,
 ) -> str:
     """Hash a batch without storing raw text, image bytes, or vectors."""
 
@@ -726,6 +766,11 @@ def embedding_batch_hash(
             for item in inputs
         ],
     }
+    # Layout records also publish source pages, headings and (for images) the
+    # embedding file digest. Reusing the same path need not mean the same crop.
+    # Preserve batch hashes for legacy Markdown without this metadata.
+    if chunks and any("page_start" in chunk.get("metadata", {}) for chunk in chunks):
+        payload["layout"] = [(chunk.get("heading_path"), chunk.get("metadata")) for chunk in chunks]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

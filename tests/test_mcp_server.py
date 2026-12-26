@@ -60,10 +60,22 @@ async def test_mcp_initialize(server):
     assert initialized.serverInfo.name == "zoterorag"
 
 
+async def test_cli_leaves_runtime_ownership_to_stdio_server(monkeypatch):
+    from zoterorag.cli import main
+
+    started = []
+    monkeypatch.setattr("zoterorag.mcp.server.main", lambda config_path: started.append(config_path))
+    assert main(["--config", "not-opened-by-cli.toml", "mcp"]) == 0
+    assert started == ["not-opened-by-cli.toml"]
+
+
 async def test_mcp_list_tools(server):
     client, _ = server
     response = await client.list_tools()
     assert {tool.name for tool in response.tools} == {
+        "zotero_rag_check_parent",
+        "zotero_rag_search_reading_records",
+        "zotero_rag_plan_reading_record",
         "zotero_rag_inspect_state",
         "zotero_rag_inspect_json",
         "zotero_rag_status",
@@ -75,6 +87,18 @@ async def test_mcp_list_tools(server):
         "zotero_rag_search_multimodal",
         "zotero_rag_get_document",
     }
+
+
+async def test_explicit_reading_and_reject_write_flags(server):
+    client, _ = server
+    result = await client.call_tool("zotero_rag_search_reading_records", {"parent_key": "PARENT01"})
+    assert json.loads(result.content[0].text) == {
+        "records": [], "has_more": False, "source": "local_reading_snapshot", "refreshed_at": None,
+    }
+    result = await client.call_tool("zotero_rag_plan_reading_record", {
+        "parent_key": "PARENT01", "text": "no write", "execute": True,
+    })
+    assert result.isError
 
 
 async def test_inspection_tools(server):
@@ -104,6 +128,19 @@ async def test_mcp_vector_search_missing_key(server, mode, query_arg):
     warning, = payload["warnings"]
     assert warning.startswith(f"{mode}_vector_unavailable:")
     assert "DASHSCOPE_API_KEY" in warning
+
+
+async def test_scoped_evidence_over_stdio(server):
+    client, _ = server
+    for mode, args in [("text", {"query": "fig", "include_vector": False, "include_fulltext": True}),
+                       ("multimodal", {"query_text": "fig"})]:
+        response = await client.call_tool(f"zotero_rag_search_{mode}", {
+            **args, "document_id": "DOC1", "context_chars": 1024, "preview_chars": 180,
+        })
+        assert not response.isError and len(response.content[0].text) <= 1024
+        assert json.loads(response.content[0].text)["documents"] == {}
+    read = await client.call_tool("zotero_rag_get_document", {"document_id": "DOC1", "chunk_id": "id"})
+    assert not read.isError and json.loads(read.content[0].text)["document"] is None
 
 
 async def test_mcp_call_unknown_tool_returns_error(server):

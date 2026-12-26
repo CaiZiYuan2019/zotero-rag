@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from .db import StateLedger
 from .search.identity import SourceIdentity, attachment_identities, document_identities
-from .search.results import strip_image_references_from_text
+from .search.results import strip_image_payload_metadata, strip_image_references_from_text
+from .zotero.reading import page_link
 
 
 DocumentConsumer = Literal["manual", "llm_text", "llm_multimodal"]
@@ -35,10 +37,12 @@ def list_documents(
     for artifact in artifacts:
         identity = identities[artifact["document_id"]]
         attachment = attachments.get(identity.attachment_key)
+        if attachment and attachment.get("pdf_role") == "bilingual":
+            continue
         documents.append(build_normalized_document_summary(artifact, attachment, identity))
 
     if include_metadata_only:
-        normalized_keys = {identity.attachment_key for identity in identities.values()}
+        normalized_keys = {document["attachment_key"] for document in documents}
         for attachment in attachments.values():
             if attachment["attachment_key"] in normalized_keys:
                 continue
@@ -53,6 +57,7 @@ def get_document(
     document_id: str,
     *,
     include_chunks: bool = False,
+    chunk_id: str | None = None,
     chunk_type: str | None = None,
     limit: int | None = None,
     consumer: DocumentConsumer = "llm_text",
@@ -60,8 +65,8 @@ def get_document(
     """Return one document with optional chunks.
 
     `llm_text` is the safe default for MCP/LLM callers: it removes image file
-    references and suppresses image chunks unless explicitly requested through a
-    non-text consumer.
+    references and returns only text chunks unless a specific chunk or type
+    is requested. Explicit image IDs return captions without file handles.
     """
 
     consumer = normalize_consumer(consumer)
@@ -75,18 +80,25 @@ def get_document(
         artifact = ledger.get_normalized_artifact(identity.document_id)
 
     attachment = ledger.get_attachment(identity.attachment_key) if identity.attachment_key else None
+    if attachment and attachment.get("pdf_role") == "bilingual":
+        artifact = None
     if artifact is not None:
         document = build_normalized_document_summary(artifact, attachment, identity)
         document["artifact"] = {**artifact_for_consumer(artifact, consumer), **identity.fields()}
         if consumer == "manual" and attachment is not None:
             document["attachment"] = attachment
         if include_chunks:
-            selected_chunk_type = "text" if consumer == "llm_text" and chunk_type is None else chunk_type
-            chunks = ledger.list_chunks(identity.document_id, chunk_type=selected_chunk_type, limit=limit)
+            selected_chunk_type = "text" if consumer == "llm_text" and chunk_type is None and chunk_id is None else chunk_type
+            chunks = ledger.list_chunks(identity.document_id, chunk_id=chunk_id, chunk_type=selected_chunk_type, limit=limit)
             document["chunks"] = [
                 identity.enrich_result(chunk_for_consumer(chunk, artifact=artifact, consumer=consumer))
                 for chunk in chunks
             ]
+            if re.fullmatch("[A-Z0-9]{8}", identity.attachment_key or ""):
+                for row in document["chunks"]:
+                    page = row["metadata"].get("page_start")
+                    if type(page) is int and page > 0:
+                        row["page_link"] = page_link(identity.attachment_key, page)
         return document
 
     if attachment is not None:
@@ -162,9 +174,7 @@ def chunk_for_consumer(
     if consumer == "llm_text":
         # Text-only document reads must not leak local image paths. Image chunks
         # can still expose captions/ids if requested explicitly, but not files.
-        metadata.pop("image_path", None)
-        metadata.pop("image_return", None)
-        item["metadata"] = metadata
+        item["metadata"] = strip_image_payload_metadata(metadata)
         return item
 
     if item.get("chunk_type") == "image" and metadata.get("image_path"):

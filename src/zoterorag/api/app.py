@@ -23,6 +23,7 @@ from ..pipeline import (
 )
 from ..providers import build_qwen_embedding_provider, provider_readiness
 from ..review import explain_attachment_review
+from ..zotero.reading import search_records, with_hints
 from ..runtime import config_as_public_dict, initialize_runtime, resync_metadata, scan_zotero_shadow
 from ..search import (
     fulltext_search,
@@ -268,6 +269,8 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             kwargs: dict[str, Any] = dict(
                 mode=str(payload.get("mode", "incremental")),  # type: ignore[arg-type]
                 zotero_key=payload.get("zotero_key"),
+                checked_parent=payload.get("checked_parent"),
+                paths=config.paths,
                 include_multimodal=bool(payload.get("include_multimodal", True)),
                 execute=execute,
             )
@@ -316,6 +319,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                 ledger,
                 str(payload["job_id"]),
                 reason=str(payload.get("reason", "manual resume")),
+                paths=config.paths,
             )
         except KeyError:
             raise _client_error(400) from None
@@ -377,17 +381,18 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
 
     @app.get("/documents", dependencies=[Depends(require_access)])
     def documents(limit: int | None = 50, include_metadata_only: bool = True) -> dict[str, Any]:
-        return {
+        return with_hints(ledger, {
             "documents": list_document_records(
                 ledger,
                 limit=_clamp_int(limit, 50, MAX_LIST_LIMIT),
                 include_metadata_only=include_metadata_only,
             )
-        }
+        })
 
     @app.get("/documents/{document_id}", dependencies=[Depends(require_access)])
     def document(
         document_id: str,
+        chunk_id: str | None = None,
         include_chunks: bool = False,
         chunk_type: str | None = None,
         limit: int | None = 20,
@@ -397,7 +402,8 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             record = get_document_record(
                 ledger,
                 document_id,
-                include_chunks=include_chunks,
+                chunk_id=chunk_id,
+                include_chunks=include_chunks or bool(chunk_id),
                 chunk_type=chunk_type,
                 limit=_clamp_int(limit, 20, MAX_LIST_LIMIT),
                 consumer=consumer,  # type: ignore[arg-type]
@@ -406,12 +412,19 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
             raise _client_error(400) from None
         if record is None:
             raise HTTPException(status_code=404, detail="document not found")
-        return {"document": record}
+        return with_hints(ledger, {"document": record})
+
+    @app.post("/search/reading-records", dependencies=[Depends(require_access)])
+    def search_reading_records(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return search_records(ledger, **payload)
+        except (TypeError, ValueError):
+            raise _client_error(400) from None
 
     @app.post("/search/metadata", dependencies=[Depends(require_access)])
     def search_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {
+            return with_hints(ledger, {
                 "results": metadata_search(
                     ledger,
                     query=str(payload.get("query", "")),
@@ -431,7 +444,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                     sort_order=str(payload.get("sort_order", "desc")),
                     match_mode=str(payload.get("match_mode", "all")),
                 )
-            }
+            })
         except (KeyError, ValueError):
             raise _client_error(400) from None
         except NotImplementedError as exc:
@@ -453,7 +466,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     @app.post("/search/by-collection", dependencies=[Depends(require_access)])
     def search_by_collection_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {
+            return with_hints(ledger, {
                 "results": search_by_collection(
                     ledger,
                     str(payload["collection_key"]),
@@ -464,7 +477,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                     sort_by=str(payload.get("sort_by", "score")),
                     sort_order=str(payload.get("sort_order", "desc")),
                 )
-            }
+            })
         except (KeyError, ValueError):
             raise _client_error(400) from None
         except NotImplementedError as exc:
@@ -473,9 +486,11 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
     @app.post("/search/fulltext", dependencies=[Depends(require_access)])
     def search_fulltext(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {
+            return with_hints(ledger, {
                 "results": fulltext_search(
                     ledger,
+                    document_id=payload.get("document_id"),
+                    distinct_documents=payload.get("distinct_documents") is True,
                     include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     query=str(payload["query"]),
                     chunk_type=payload.get("chunk_type"),
@@ -486,7 +501,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                     sort_by=str(payload.get("sort_by", "score")),
                     match_mode=str(payload.get("match_mode", "all")),
                 )
-            }
+            })
         except (KeyError, ValueError):
             raise _client_error(400) from None
         except NotImplementedError as exc:
@@ -499,8 +514,10 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
         try:
             profile = _resolve_profile(payload.get("profile_name"), mode="text")
             provider = explicit_embedding_provider(payload, profile, project_root)
-            return {
+            return with_hints(ledger, {
                 "results": search_vector_index(
+                    document_id=payload.get("document_id"),
+                    distinct_documents=payload.get("distinct_documents") is True,
                     include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
@@ -514,7 +531,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                     provider=provider,
                     vector_backend=profile["backend"],
                 )
-            }
+            })
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except (FileNotFoundError, KeyError, RuntimeError, ValueError):
@@ -532,8 +549,10 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
         try:
             profile = _resolve_profile(payload.get("profile_name"), mode="multimodal")
             provider = explicit_embedding_provider(payload, profile, project_root)
-            return {
+            return with_hints(ledger, {
                 "results": search_vector_index(
+                    document_id=payload.get("document_id"),
+                    distinct_documents=payload.get("distinct_documents") is True,
                     include_duplicate_sources=payload.get("include_duplicate_sources") is True,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
@@ -552,7 +571,7 @@ def create_app(config_path: str | Path = "config/config.toml") -> Any:
                     provider=provider,
                     vector_backend=profile["backend"],
                 )
-            }
+            })
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except (FileNotFoundError, KeyError, RuntimeError, ValueError):

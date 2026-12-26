@@ -11,6 +11,7 @@ from ..documents import get_document
 from ..embeddings import search_vector_index
 from ..embeddings.indexer import SearchMode
 from ..models import list_embedding_model_catalog
+from ..pipeline.progress import summarize_library
 from ..search import (
     fulltext_search,
     get_collection_tree,
@@ -20,6 +21,12 @@ from ..search import (
     search_by_collection,
 )
 from ..search.results import RerankNotSupportedError, ensure_rerank_disabled
+from ..search.identity import document_identities
+from ..zotero.agent import plan_write
+from ..zotero.local_api import LocalZotero
+from ..zotero.preflight import check_parent
+from ..zotero.reading import reading_hints, search_records, with_hints
+from .compact import compact_evidence, validate_budget
 
 
 McpConsumer = Literal["llm_text", "llm_multimodal"]
@@ -71,7 +78,7 @@ def zotero_rag_status(context: McpToolContext) -> dict[str, Any]:
     return {
         "library": {
             "total_attachments": sum(attachments.values()),
-            "buildable": attachments.get("included_auto", 0),
+            "buildable": summarize_library(context.ledger.list_attachments(limit=None))["buildable_count"],
             "needs_review": attachments.get("needs_review", 0),
         },
         "build": {
@@ -91,6 +98,18 @@ def zotero_rag_status(context: McpToolContext) -> dict[str, Any]:
 
 def zotero_rag_list_models(context: McpToolContext) -> dict[str, Any]:
     return list_embedding_model_catalog(context.ledger)
+
+
+def zotero_rag_check_parent(context: McpToolContext, *, parent_key: str) -> dict[str, Any]:
+    return check_parent(context.config.paths, parent_key)
+
+
+def zotero_rag_search_reading_records(context: McpToolContext, **filters: Any) -> dict[str, Any]:
+    return search_records(context.ledger, **filters)
+
+
+def zotero_rag_plan_reading_record(context: McpToolContext, *, parent_key: str, **options: Any) -> dict[str, Any]:
+    return plan_write(LocalZotero().snapshot(parent_key), context.config.paths.zotero_storage, **options)
 
 
 def zotero_rag_metadata_search(
@@ -138,7 +157,7 @@ def zotero_rag_metadata_search(
         )
     except ValueError as exc:
         return {"results": [], "warnings": [str(exc)]}
-    return {"results": results, "warnings": []}
+    return with_hints(context.ledger, {"results": results, "warnings": []})
 
 
 def zotero_rag_list_collections(
@@ -174,19 +193,23 @@ def zotero_rag_search_collection(
         )
     except ValueError as exc:
         return {"results": [], "warnings": [str(exc)]}
-    return {"results": results, "warnings": []}
+    return with_hints(context.ledger, {"results": results, "warnings": []})
 
 
 def zotero_rag_search_text(
     context: McpToolContext,
     *,
     query: str,
+    document_id: str | None = None,
+    distinct_documents: bool = False,
     profile_name: str | None = None,
     top_k: int = 10,
     include_duplicate_sources: bool = False,
     include_metadata: bool = False,
     include_fulltext: bool = False,
     include_vector: bool = True,
+    context_chars: int | None = None,
+    preview_chars: int | None = None,
     rerank: bool = False,
 ) -> dict[str, Any]:
     """Text-only MCP search.
@@ -201,6 +224,7 @@ def zotero_rag_search_text(
     fresh library can still use direct metadata/fulltext before vectors exist.
     """
 
+    validate_budget(context_chars, preview_chars)
     warnings: list[str] = []
     try:
         ensure_rerank_disabled(rerank)
@@ -208,24 +232,25 @@ def zotero_rag_search_text(
         return {"results": [], "warnings": [str(exc)], "consumer": "llm_text", "image_return": "none"}
     results: list[dict[str, Any]] = []
     if include_metadata:
-        results.extend(
-            label_results(
-                metadata_search(
-                    context.ledger,
-                    query=query,
-                    limit=top_k,
-                    consumer="llm_text",
-                    rerank=False,
-                ),
-                source="metadata",
-            )
+        attachment_keys = None
+        if document_id is not None:
+            identity = document_identities(context.ledger, [document_id])[document_id]
+            attachment_keys = [identity.attachment_key] if identity.attachment_key else []
+        metadata = metadata_search(
+            context.ledger, query=query, limit=top_k, attachment_keys=attachment_keys,
+            consumer="llm_text", rerank=False,
         )
+        if document_id is not None:
+            metadata = [row for row in metadata if row["document_id"] == document_id]
+        results.extend(label_results(metadata, source="metadata"))
     if include_fulltext:
         results.extend(
             label_results(
                 fulltext_search(
                     context.ledger,
                     query=query,
+                    document_id=document_id,
+                    distinct_documents=distinct_documents,
                     chunk_type="text",
                     include_duplicate_sources=include_duplicate_sources,
                     limit=top_k,
@@ -245,6 +270,8 @@ def zotero_rag_search_text(
                         profile_name=profile_name,
                         query=query,
                         mode="text",
+                        document_id=document_id,
+                        distinct_documents=distinct_documents,
                         include_duplicate_sources=include_duplicate_sources,
                         top_k=top_k,
                         consumer="llm_text",
@@ -256,18 +283,32 @@ def zotero_rag_search_text(
             )
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             warnings.append(f"text_vector_unavailable:{exc}")
-    return {
+    if distinct_documents:
+        # Each ranked source has already applied the cap before its top_k.
+        # Keep the existing source order across metadata, FTS and vectors.
+        by_document = {}
+        for row in results:
+            by_document.setdefault(row["document_id"], row)
+        results = list(by_document.values())
+    if context_chars is not None:
+        _fill_missing_titles(context, results)
+        return compact_evidence(results, warnings, context_chars=context_chars,
+                                hints=reading_hints(context.ledger, results),
+                                preview_chars=preview_chars, top_k=top_k)
+    return with_hints(context.ledger, {
         "results": results[:top_k],
         "warnings": warnings,
         "consumer": "llm_text",
         "image_return": "none",
-    }
+    })
 
 
 def zotero_rag_search_multimodal(
     context: McpToolContext,
     *,
     query_text: str,
+    document_id: str | None = None,
+    distinct_documents: bool = False,
     query_image: dict[str, Any] | None = None,
     profile_name: str | None = None,
     top_k: int = 10,
@@ -276,6 +317,8 @@ def zotero_rag_search_multimodal(
     image_return: ImageReturn = "none",
     max_images: int = 5,
     max_image_bytes: int = 256 * 1024,
+    context_chars: int | None = None,
+    preview_chars: int | None = None,
     rerank: bool = False,
 ) -> dict[str, Any]:
     """MCP multimodal search facade.
@@ -287,6 +330,9 @@ def zotero_rag_search_multimodal(
 
     consumer = normalize_mcp_consumer(consumer)
     image_return = normalize_image_return(image_return)
+    validate_budget(context_chars, preview_chars)
+    if context_chars is not None and image_return != "none":
+        raise ValueError("compact results require image_return='none'")
     if consumer == "llm_text":
         image_return = "none"
     try:
@@ -300,6 +346,9 @@ def zotero_rag_search_multimodal(
             profile_name=profile_name,
             query=query_text,
             mode="multimodal",
+            document_id=document_id,
+            collapse_figures=context_chars is not None,
+            distinct_documents=distinct_documents,
             include_duplicate_sources=include_duplicate_sources,
             top_k=top_k,
             consumer=consumer,
@@ -315,18 +364,34 @@ def zotero_rag_search_multimodal(
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         results = []
         warnings = [f"multimodal_vector_unavailable:{exc}"]
-    return {
+    if context_chars is not None:
+        _fill_missing_titles(context, results)
+        return compact_evidence(results, warnings, context_chars=context_chars,
+                                hints=reading_hints(context.ledger, results),
+                                preview_chars=preview_chars, top_k=top_k)
+    return with_hints(context.ledger, {
         "results": label_results(results, source="multimodal_vector"),
         "warnings": warnings,
         "consumer": consumer,
         "image_return": image_return,
-    }
+    })
+
+
+def _fill_missing_titles(context: McpToolContext, results: list[dict[str, Any]]) -> None:
+    """Legacy Markdown vectors often only carry the document ID as a title."""
+    missing = [row for row in results if not (row.get("metadata") or {}).get("title")
+               and row.get("attachment_key") and row.get("title") in (None, "", row["document_id"])]
+    if missing:
+        titles = context.ledger.attachment_titles(row["attachment_key"] for row in missing)
+        for row in missing:
+            row["title"] = titles.get(row["attachment_key"]) or row["document_id"]
 
 
 def zotero_rag_get_document(
     context: McpToolContext,
     *,
     document_id: str,
+    chunk_id: str | None = None,
     include_chunks: bool = True,
     chunk_type: str | None = None,
     limit: int | None = 20,
@@ -336,12 +401,13 @@ def zotero_rag_get_document(
     document = get_document(
         context.ledger,
         document_id,
+        chunk_id=chunk_id,
         include_chunks=include_chunks,
         chunk_type=chunk_type,
         limit=limit,
         consumer=consumer,
     )
-    return {"document": document, "consumer": consumer}
+    return with_hints(context.ledger, {"document": document, "consumer": consumer})
 
 
 def label_results(results: list[dict[str, Any]], *, source: str) -> list[dict[str, Any]]:

@@ -11,6 +11,7 @@ from ..db import JobEvent, StateLedger
 from ..embeddings.profile import embedding_profile_hash
 from ..embeddings.indexer import (
     IndexResult,
+    expected_layout_batch,
     index_normalized_document,
     publish_staged_documents,
     stage_indexed_document,
@@ -24,12 +25,13 @@ from ..pdf_pages import get_pdf_page_count
 from ..search.results import RerankNotSupportedError
 from ..extractors.segments import PageSegment, compute_page_segments
 from ..extractors.cache import UNKNOWN_PAGE_COUNT_FALLBACK, sha256_file
-from ..config.settings import ExtractConfig
+from ..config.settings import ExtractConfig, PathsConfig
+from ..zotero.preflight import checked_source
+from ..zotero.roles import INCLUDED, pdf_block_reason, require_body_source
 from .runner import acquire_runner_lock
 
 
 IngestMode = Literal["incremental", "full"]
-BUILDABLE_CLASSIFICATIONS = {"included_auto", "included_manual"}
 DONE_EXTRACT_STATES = {"downloaded", "normalized"}
 
 
@@ -50,7 +52,8 @@ def create_ingest_plan(
     if mode not in {"incremental", "full"}:
         raise ValueError("ingest mode must be 'incremental' or 'full'")
 
-    attachments = select_candidate_attachments(ledger, zotero_key=zotero_key)
+    skipped: list[dict[str, Any]] = []
+    attachments = select_candidate_attachments(ledger, zotero_key=zotero_key, skipped=skipped)
     artifacts_by_attachment = {
         artifact.get("attachment_key"): artifact
         for artifact in ledger.list_normalized_artifacts(limit=None)
@@ -81,7 +84,40 @@ def create_ingest_plan(
         "multimodal_profile": multimodal_profile["name"] if multimodal_profile else None,
         "summary": summary,
         "documents": documents,
+        "skipped": skipped,
     }
+
+
+def _check_target(ledger, plan, paths, parent_key, expected_sha256=None):
+    """Pin a single reviewed attachment. Re-run the same checks on resume."""
+    if paths is None or paths.state_db.resolve() != ledger.db_path.resolve() or not plan["zotero_key"]:
+        raise ValueError("Checked ingest requires a single attachment key and the configured ledger")
+    key = plan["zotero_key"]
+    facts = checked_source(paths, parent_key, key, expected_sha256)
+    if len(plan["documents"]) != 1 or plan["documents"][0]["attachment_key"] != key:
+        raise ValueError("Expected exactly the checked PDF in the plan. Scan and review it first.")
+    document = plan["documents"][0]
+    if document["parent_key"] != parent_key:
+        raise ValueError("Parent changed during planning")
+    document["expected_pdf_sha256"] = facts["sha256"]
+    document["pages"] = facts["pages"]
+    document["bytes"] = facts["bytes"]
+    if plan["mode"] != "full":
+        # A previous edition may have finished OCR but not normalization.
+        # Validate the actual source(s) selected for reuse, including every
+        # segment. An unrelated historical job must not veto the new plan.
+        extract = next(stage for stage in document["stages"] if stage["stage"] == "extract")
+        source_ids = set(extract.get("segment_job_ids") or [])
+        if extract.get("job_id"):
+            source_ids.add(extract["job_id"])
+        artifact = ledger.get_normalized_artifact(document["document_id"])
+        if artifact and artifact.get("extract_job_id"):
+            source_ids.add(artifact["extract_job_id"])
+        for source_id in source_ids:
+            old = ledger.get_extract_job(job_id=source_id)
+            if not old or old.get("pdf_sha256") != facts["sha256"]:
+                raise ValueError("Cannot verify cached OCR against this PDF. Review before a full ingest.")
+    return {"parent_key": parent_key, "sha256": facts["sha256"]}
 
 
 def start_ingest_job(
@@ -89,6 +125,8 @@ def start_ingest_job(
     *,
     mode: IngestMode = "incremental",
     zotero_key: str | None = None,
+    checked_parent: str | None = None,
+    paths: PathsConfig | None = None,
     include_multimodal: bool = True,
     execute: bool = False,
     # --- execution dependencies (required when execute=True) ---
@@ -136,6 +174,8 @@ def start_ingest_job(
         "execute": execute,
         "summary": plan["summary"],
     }
+    if checked_parent is not None:
+        payload["checked_source"] = _check_target(ledger, plan, paths, checked_parent)
 
     if not execute:
         job_id = ledger.create_job("ingest", payload)
@@ -587,6 +627,7 @@ def resume_ingest_job(
     job_id: str,
     *,
     reason: str = "manual resume",
+    paths: PathsConfig | None = None,
     execute: bool = False,
     # --- execution dependencies (required when execute=True) ---
     extract_manager: Any = None,
@@ -608,6 +649,7 @@ def resume_ingest_job(
     """
     job = require_ingest_job(ledger, job_id)
     payload = dict(job.get("payload") or {})
+    check = payload.get("checked_source")
 
     if execute:
         # Pure argument validation before any lock/ledger mutation.
@@ -624,6 +666,8 @@ def resume_ingest_job(
             zotero_key=payload.get("zotero_key"),
             include_multimodal=bool(payload.get("include_multimodal", True)),
         )
+        if check:
+            _check_target(ledger, plan, paths, check["parent_key"], check["sha256"])
         ledger.add_event(
             JobEvent(
                 job_id=job_id,
@@ -668,6 +712,8 @@ def resume_ingest_job(
             zotero_key=payload.get("zotero_key"),
             include_multimodal=bool(payload.get("include_multimodal", True)),
         )
+        if check:
+            _check_target(ledger, plan, paths, check["parent_key"], check["sha256"])
         ledger.add_event(
             JobEvent(
                 job_id=job_id,
@@ -703,18 +749,21 @@ def cancel_ingest_job(ledger: StateLedger, job_id: str, *, reason: str = "manual
     return transition_ingest_job(ledger, job_id, status="cancelled", stage="cancel", message=reason)
 
 
-def select_candidate_attachments(ledger: StateLedger, *, zotero_key: str | None) -> list[dict[str, Any]]:
-    attachments = [
-        item
-        for item in ledger.list_attachments(limit=None)
-        if item["classification"] in BUILDABLE_CLASSIFICATIONS
-    ]
-    if zotero_key is not None:
-        attachments = [
-            item
-            for item in attachments
-            if item["attachment_key"] == zotero_key or item.get("parent_key") == zotero_key
-        ]
+def select_candidate_attachments(
+    ledger: StateLedger, *, zotero_key: str | None, skipped: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    attachments = []
+    for item in ledger.list_attachments(limit=None):
+        key = item["attachment_key"]
+        if zotero_key is not None and zotero_key not in (key, item.get("parent_key")):
+            continue
+        reason = pdf_block_reason(item)
+        if reason is None and item["classification"] in INCLUDED:
+            attachments.append(item)
+        elif skipped is not None and (zotero_key or item["classification"] in INCLUDED):
+            skipped.append({"attachment_key": key, "reason": reason or item["classification"]})
+    if zotero_key and not attachments and skipped == []:
+        skipped.append({"zotero_key": zotero_key, "reason": "not_in_ledger_check_sqlite_and_scan"})
     return attachments
 
 
@@ -754,6 +803,8 @@ def plan_attachment(
     return {
         "attachment_key": attachment["attachment_key"],
         "parent_key": attachment.get("parent_key"),
+        "pdf_role": attachment.get("pdf_role"),
+        "content_fingerprint": attachment.get("content_fingerprint"),
         "document_id": document_id,
         "title": attachment.get("title"),
         "classification": attachment["classification"],
@@ -888,6 +939,10 @@ def stage_for_embedding(
     if checkpoint is not None and checkpoint["status"] == "indexed" and not force:
         checkpoint_hash = checkpoint.get("payload", {}).get("profile_hash")
         if checkpoint_hash == current_hash:
+            expected = expected_layout_batch(ledger, artifact, profile)
+            if expected and expected != checkpoint.get("payload", {}).get("embedding_batch_hash"):
+                return {"stage": stage_name, "status": "pending", "reason": "layout_inputs_changed",
+                        "profile_hash": current_hash}
             return {
                 "stage": stage_name,
                 "status": "done",
@@ -1024,6 +1079,9 @@ def _execute_document_stages(
     attachment_key = document["attachment_key"]
     document_id = document["document_id"]
     staged_before = len(embed_collector) if embed_collector is not None else 0
+    current = require_body_source(ledger, attachment_key, reviewed=True)
+    if document.get("content_fingerprint") and current["content_fingerprint"] != document["content_fingerprint"]:
+        raise ValueError(f"{attachment_key}: attachment changed since planning. Plan again.")
 
     for stage in document["stages"]:
         stage_name = stage["stage"]
@@ -1059,6 +1117,7 @@ def _execute_document_stages(
                 document_id=document_id,
                 document=document,
                 normalized_dir=normalized_dir,
+                extract_config=extract_config,
             )
         elif stage_name.startswith("embed:"):
             profile_name = stage_name[len("embed:"):]
@@ -1107,9 +1166,7 @@ def _execute_extract_stage(
         # implicit None.
         return "done"
 
-    attachment = ledger.get_attachment(attachment_key)
-    if attachment is None:
-        raise ValueError(f"attachment not found in ledger: {attachment_key}")
+    attachment = require_body_source(ledger, attachment_key, reviewed=True)
 
     file_path = attachment.get("file_path")
     if not file_path or not Path(file_path).is_file():
@@ -1129,6 +1186,8 @@ def _execute_extract_stage(
         raise ValueError(f"missing segment job for {attachment_key}")
     previous_job = ledger.get_extract_job(job_id=extract_stage["job_id"]) if extract_stage.get("job_id") else None
     pdf_sha256 = sha256_file(file_path)
+    if document.get("expected_pdf_sha256", pdf_sha256) != pdf_sha256:
+        raise ValueError(f"{attachment_key}: PDF changed after preflight")
     if previous_job and previous_job["pdf_sha256"] == pdf_sha256 and not previous_job.get("selected_pages"):
         result = extract_manager.resume_extraction(previous_job["job_id"])
         return _checkpoint_single_extract_result(ledger=ledger, job_id=job_id, attachment_key=attachment_key, result=result)
@@ -1151,11 +1210,36 @@ def _execute_extract_stage(
     should_split = bool(previous_jobs or saved.get("segment_size")) or (
         extract_config.split_large_pdfs and total_pages is not None and total_pages > segment_size
     )
+    segments = None
+    if "segment_counts" in saved:
+        counts = saved["segment_counts"]
+        if (not isinstance(counts, list) or not counts
+                or any(type(n) is not int or not 1 <= n <= segment_size for n in counts)
+                or sum(counts) != total_pages):
+            raise ValueError(f"invalid saved page plan for {attachment_key}")
+        segments = []
+        start = 1
+        for i, count in enumerate(counts):
+            segments.append(PageSegment(i, f"{start}-{start + count - 1}", count))
+            start += count
+        should_split = True
+    elif deepseek and not previous_jobs and not saved.get("segment_size") and extract_config.split_large_pdfs:
+        from ..extractors.deepseek import DeepSeekOCRProvider, MAX_BYTES, plan_deepseek_segments
+
+        if Path(file_path).stat().st_size > MAX_BYTES or (
+            should_split and isinstance(extract_manager.provider, DeepSeekOCRProvider)
+        ):
+            if not total_pages:
+                raise ValueError(f"cannot size PDF pages for {attachment_key}")
+            segments = plan_deepseek_segments(Path(file_path), total_pages, segment_size)
+            should_split = True
     running_payload = {"job_id": job_id, "input_file": str(file_path)}
     if should_split:
         if total_pages is None:
             raise ValueError(f"cannot verify segment page coverage for {attachment_key}")
         running_payload.update(segment_size=segment_size, ocr_provider=extract_manager.provider.name, pdf_sha256=pdf_sha256)
+        if segments:
+            running_payload["segment_counts"] = [segment.page_count for segment in segments]
         if previous_jobs:
             running_payload["segment_job_ids"] = [job["job_id"] for job in previous_jobs]
     ledger.checkpoint(attachment_key, "extract", "running", running_payload)
@@ -1182,7 +1266,7 @@ def _execute_extract_stage(
             result=result,
         )
 
-    segments = compute_page_segments(total_pages, segment_size)
+    segments = segments or compute_page_segments(total_pages, segment_size)
     _progress(f"  extract: splitting PDF into {len(segments)} segments (pages={total_pages})...")
     existing_segments = {job["selected_pages"]: job for job in previous_jobs}
 
@@ -1370,11 +1454,15 @@ def _merge_and_checkpoint_segments(
         segment_dirs = segment_artifact_dirs_from_jobs(segment_jobs)
         merge_extract_segments(segment_dirs, merged_dir)
 
+    # Retain irregular byte-limited ranges if a later repair needs to re-merge.
+    saved = (ledger.get_checkpoint(attachment_key, "extract") or {}).get("payload") or {}
+    plan = {k: saved[k] for k in ("segment_size", "segment_counts", "ocr_provider", "pdf_sha256") if k in saved}
     ledger.checkpoint(
         attachment_key,
         "extract",
         "done",
         {
+            **plan,
             "job_id": job_id,
             "extract_job_id": segment_job_ids[0],
             "segment_job_ids": segment_job_ids,
@@ -1516,6 +1604,7 @@ def _execute_normalize_stage(
     document_id: str,
     document: dict[str, Any],
     normalized_dir: Path,
+    extract_config: ExtractConfig | None = None,
 ) -> None:
     """Run offline markdown normalization for one document."""
 
@@ -1590,6 +1679,7 @@ def _execute_normalize_stage(
     )
 
     _progress(f"  normalize: {document_id}...")
+    extract_config = extract_config or ExtractConfig()
     normalize_result = normalize_markdown_document(
         source_markdown=source_md,
         output_root=normalized_dir,
@@ -1597,6 +1687,8 @@ def _execute_normalize_stage(
         attachment_key=attachment_key,
         extract_job_id=extract_job["job_id"],
         segment_job_ids=segment_job_ids,
+        layout_target=extract_config.layout_target,
+        layout_overlap=extract_config.layout_overlap,
     )
     _progress(f"  normalize: {normalize_result.ledger_artifact()['chunk_count']} chunks, {normalize_result.ledger_artifact()['image_count']} images")
 

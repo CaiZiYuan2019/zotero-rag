@@ -64,6 +64,17 @@ default_for_multimodal = true
 
 
 class CliParserTests(unittest.TestCase):
+    def test_api_preflight_and_handoff_never_open_a_second_ledger(self) -> None:
+        with workspace_tmpdir("cli-api-") as root:
+            config = write_config(root)
+            args = ["--config", str(config), "serve"]
+            with patch("zoterorag.cli.serve_api") as serve:
+                self.assertEqual(run_main([*args, "--check"])[0], 0)
+                serve.assert_not_called()
+                self.assertEqual(run_main(args)[0], 0)
+                serve.assert_called_once_with(str(config), host=None, port=None)
+            self.assertFalse((root / "data").exists())
+
     def test_build_parser_exposes_high_risk_commands(self) -> None:
         parser = build_parser()
         commands = {action.dest: action.choices for action in parser._actions if hasattr(action, "choices")}

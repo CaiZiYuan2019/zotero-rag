@@ -50,7 +50,10 @@ class ReviewExplanationTests(unittest.TestCase):
                 self.assertEqual("included_manual", dual["classification"])
                 self.assertEqual("include", dual["manual_rule"]["decision"])
                 self.assertIn("manual_rule_overrides_automatic_classification_on_next_scan", dual["policy_notes"])
-                self.assertIn("attachment_is_eligible_for_ingest_planning", dual["policy_notes"])
+                # The saved review decision survives. It cannot grant an OCR
+                # exception for a possible reading copy without a role check.
+                self.assertIn("confirm_possible_bilingual", dual["policy_notes"])
+                self.assertNotIn("attachment_is_eligible_for_ingest_planning", dual["policy_notes"])
                 with self.assertRaises(KeyError):
                     explain_attachment_review(ledger, "NO_SUCH_KEY")
             finally:

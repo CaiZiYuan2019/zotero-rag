@@ -138,15 +138,22 @@ class ExtractConfig:
     max_resubmit_attempts: int = 3
     provider: str = "deepseek"
     deepseek_concurrency: int = 15
-    deepseek_pages_per_request: int = 8
+    deepseek_pages_per_request: int = 1000
+    layout_target: int = 512
+    layout_overlap: int = 64
 
     def __post_init__(self) -> None:
+        from ..normalize.layout import LayoutPolicy
+
+        LayoutPolicy(self.layout_target, self.layout_overlap)
         if self.provider not in {"deepseek", "mineru"}:
             raise ValueError("extract.provider must be deepseek or mineru")
         for name in ("deepseek_concurrency", "deepseek_pages_per_request"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"extract.{name} must be a positive integer")
+        if self.deepseek_pages_per_request > 1000:
+            raise ValueError("extract.deepseek_pages_per_request must not exceed 1000")
         if not isinstance(self.max_pages_per_extraction, int) or self.max_pages_per_extraction < 1:
             raise ValueError(
                 f"extract.max_pages_per_extraction must be a positive integer, "
@@ -422,7 +429,9 @@ def load_config(path: str | Path = "config/config.toml") -> AppConfig:
     extract = ExtractConfig(
         provider=extract_data.get("provider", "deepseek"),
         deepseek_concurrency=extract_data.get("deepseek_concurrency", 15),
-        deepseek_pages_per_request=extract_data.get("deepseek_pages_per_request", 8),
+        deepseek_pages_per_request=extract_data.get("deepseek_pages_per_request", 1000),
+        layout_target=extract_data.get("layout_target", 512),
+        layout_overlap=extract_data.get("layout_overlap", 64),
         split_large_pdfs=_parse_bool(
             extract_data.get("split_large_pdfs", True),
             "extract.split_large_pdfs",

@@ -70,6 +70,9 @@ def normalize_markdown_document(
     extract_job_id: str | None = None,
     segment_job_ids: list[str] | None = None,
     image_policy: ImagePolicy | None = None,
+    layout_target: int = 512,
+    layout_overlap: int = 64,
+    use_layout: bool = True,
 ) -> NormalizeResult:
     """Normalize a MinerU-like Markdown folder into durable local artifacts.
 
@@ -81,6 +84,9 @@ def normalize_markdown_document(
     policy = image_policy or ImagePolicy()
     source_path = Path(source_markdown)
     markdown_text = source_path.read_text(encoding="utf-8")
+    from .layout import LayoutPolicy, layout_chunks, load_layout
+
+    blocks = load_layout(source_path, markdown_text) if use_layout else None
     artifact_dir = Path(output_root) / sanitize_id(document_id)
     images_dir = artifact_dir / "images"
     embedding_images_dir = artifact_dir / policy.embedding_dir_name
@@ -92,7 +98,20 @@ def normalize_markdown_document(
     normalized_text = rewrite_image_references(markdown_text, mapping)
     images = copy_images(mapping, images_dir, embedding_images_dir, policy)
     images = assign_image_runs(images, markdown_text)
-    chunks = build_chunks(document_id=document_id, markdown_text=normalized_text, images=images)
+    if blocks:
+        policy_v2 = LayoutPolicy(layout_target, layout_overlap)
+        image_chunks = [_image_chunk(document_id, image) for image in images]
+        chunks = layout_chunks(document_id, blocks, image_chunks, policy_v2)
+        for image, chunk in zip(images, image_chunks, strict=True):
+            meta = chunk["metadata"]
+            for field in ("page_start", "page_end", "figure_number", "caption_page",
+                          "image_run_id", "image_run_position", "image_run_count"):
+                if field in meta:
+                    image[field] = meta[field]
+        strategy = {"name": "deepseek-layout-v2", **policy_v2.__dict__}
+    else:
+        chunks = build_chunks(document_id=document_id, markdown_text=normalized_text, images=images)
+        strategy = {"name": "markdown-v1"}
 
     document_md = artifact_dir / "document.md"
     image_manifest = images_dir / "original_manifest.json"
@@ -118,6 +137,7 @@ def normalize_markdown_document(
         "image_count": len(images),
         "chunk_count": len(chunks),
         "image_policy": policy.__dict__,
+        "chunk_policy": strategy,
     }
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return NormalizeResult(
@@ -175,7 +195,7 @@ def resolve_local_image(target: str, markdown_parent: Path) -> Path:
     path_text = target.strip()
     if path_text.startswith("<") and path_text.endswith(">"):
         path_text = path_text[1:-1]
-    path = Path(path_text.replace("/", "\\"))
+    path = Path(path_text.replace("\\", "/"))
     if not path.is_absolute():
         path = markdown_parent / path
     return path.resolve()
@@ -582,36 +602,38 @@ def build_chunks(document_id: str, markdown_text: str, images: list[dict[str, An
         if after_text:
             parts.append(after_text)
         context_text = "\n".join(parts)
-        image_chunks.append(
-            {
-                "chunk_id": f"{document_id}:image:{image['image_index']:05d}",
-                "document_id": document_id,
-                "chunk_type": "image",
-                "chunk_index": len(text_chunks) + image["image_index"],
-                "text": context_text,
-                "heading_path": img_heading_path,
-                "metadata": {
-                    "image_index": image["image_index"],
-                    "image_path": image["ordered_relative_path"],
-                    "image_embedding_path": image.get("embedding_policy", {}).get("embedding_relative_path"),
-                    "image_embedding_status": image.get("embedding_policy", {}).get("status"),
-                    "image_run_id": f"{document_id}:{image['image_run_id']}",
-                    "image_run_position": image["image_run_position"],
-                    "image_run_count": image["image_run_count"],
-                    "width": image.get("width"),
-                    "height": image.get("height"),
-                    "pixel_count": image.get("pixel_count"),
-                    "image_quality_flags": image.get("image_quality_flags", []),
-                    "embedding_policy": image.get("embedding_policy", {}),
-                    "image_return": "file_ref",
-                },
-            }
-        )
+        chunk = _image_chunk(document_id, image)
+        chunk.update(text=context_text, heading_path=img_heading_path,
+                     chunk_index=len(text_chunks) + image["image_index"])
+        image_chunks.append(chunk)
     chunks = text_chunks + image_chunks
     for index, chunk in enumerate(chunks):
         chunk["prev_chunk_id"] = chunks[index - 1]["chunk_id"] if index > 0 else None
         chunk["next_chunk_id"] = chunks[index + 1]["chunk_id"] if index + 1 < len(chunks) else None
     return chunks
+
+
+def _image_chunk(document_id: str, image: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "chunk_id": f"{document_id}:image:{image['image_index']:05d}",
+        "document_id": document_id,
+        "chunk_type": "image",
+        "metadata": {
+            "image_index": image["image_index"],
+            "image_path": image["ordered_relative_path"],
+            "image_embedding_path": image.get("embedding_policy", {}).get("embedding_relative_path"),
+            "image_embedding_status": image.get("embedding_policy", {}).get("status"),
+            "image_run_id": f"{document_id}:{image['image_run_id']}",
+            "image_run_position": image["image_run_position"],
+            "image_run_count": image["image_run_count"],
+            "width": image.get("width"),
+            "height": image.get("height"),
+            "pixel_count": image.get("pixel_count"),
+            "image_quality_flags": image.get("image_quality_flags", []),
+            "embedding_policy": image.get("embedding_policy", {}),
+            "image_return": "file_ref",
+        },
+    }
 
 
 def split_markdown_target(target: str) -> tuple[str, str, str]:

@@ -74,3 +74,6 @@ uv.lock
 /tools/*.zip
 /docs/ATTACHMENT_HASH_AUDIT_20261125.md
 .pytest_cache/
+
+# Local upstream checkout for Zotero CLI / MCP compatibility checks.
+/reference/zotero_mcp_main_*/

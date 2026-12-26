@@ -114,6 +114,7 @@ def strip_image_payload_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     blocked_keys = {
         "image_path",
         "image_embedding_path",
+        "embedding_policy",
         "embedding_relative_path",
         "image_return",
         "file_ref",

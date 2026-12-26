@@ -25,9 +25,11 @@ def source_catalog(ledger):
     return statuses, hashes, groups
 
 
-def select_hits(ledger, hits, limit, include_duplicate_sources):
+def select_hits(ledger, hits, limit, include_duplicate_sources, *, collapse_figures=False, distinct_documents=False):
     statuses, hashes, groups = source_catalog(ledger)
     selected = []
+    figures = set()
+    documents = set()
     representatives = {}
     if not include_duplicate_sources and any(len(g) > 1 for g in groups.values()):
         hits = list(hits)
@@ -36,7 +38,7 @@ def select_hits(ledger, hits, limit, include_duplicate_sources):
             key = identity.document_id
             digest = hashes.get(key)
             status = statuses.get(identity.attachment_key)
-            if digest and len(groups[digest]) > 1 and status != "deleted":
+            if digest and len(groups[digest]) > 1 and status not in {"deleted", "bilingual"}:
                 rank = (status != "included_auto", -row["score"], identity.attachment_key or key, key)
                 if digest not in best or rank < best[digest]:
                     best[digest] = rank
@@ -44,9 +46,11 @@ def select_hits(ledger, hits, limit, include_duplicate_sources):
     for row, identity in hits:
         if len(selected) >= limit:
             break
-        if statuses.get(identity.attachment_key) == "deleted":
+        if statuses.get(identity.attachment_key) in {"deleted", "bilingual"}:
             continue
         key = identity.document_id
+        if distinct_documents and key in documents:
+            continue
         digest = hashes.get(key)
         metadata = dict(row.get("metadata") or {})
         if digest is None:
@@ -55,5 +59,12 @@ def select_hits(ledger, hits, limit, include_duplicate_sources):
             if not include_duplicate_sources and representatives[digest] != key:
                 continue
             metadata["duplicate_sources"] = [s for s in groups[digest] if s["document_id"] != key]
+        if collapse_figures and metadata.get("figure_number") and metadata.get("image_run_id"):
+            figure = (key, metadata["image_run_id"])
+            if figure in figures:
+                continue
+            figures.add(figure)
+        if distinct_documents:
+            documents.add(key)
         selected.append(({**row, "metadata": metadata}, identity))
     return selected

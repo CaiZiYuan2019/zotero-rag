@@ -17,7 +17,7 @@ import uuid
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 # Ordered column list for the standalone attachments FTS5 index. The migration
@@ -57,7 +57,8 @@ _ATTACHMENT_SELECT_COLUMNS = """attachment_key, parent_key, content_type, relati
                    scan_status, first_seen_at, last_seen_at, updated_at,
                    creators_json, collections_json, tags_json, item_type,
                    publication_title, doi, date_added, date_modified,
-                   date_year, date_normalized"""
+                   date_year, date_normalized, pdf_role, original_attachment_key,
+                   role_sha256, original_sha256"""
 
 
 def utc_now() -> str:
@@ -546,7 +547,35 @@ class StateLedger:
                     "date_modified": "TEXT",
                     "date_year": "INTEGER",
                     "date_normalized": "TEXT",
+                    "pdf_role": "TEXT CHECK (pdf_role IN ('original','bilingual','supplement'))",
+                    "original_attachment_key": "TEXT",
+                    "role_sha256": "TEXT",
+                    "original_sha256": "TEXT",
                 },
+            )
+            # A reading snapshot can precede the first attachment scan. No FK
+            # to OCR artifacts, no FTS triggers, and no record text in metadata.
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reading_records (
+                    record_key TEXT PRIMARY KEY NOT NULL,
+                    parent_key TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('note','annotation')),
+                    attachment_key TEXT,
+                    annotation_type TEXT,
+                    page_index INTEGER CHECK (page_index IS NULL OR page_index >= 0),
+                    origin TEXT NOT NULL CHECK (origin IN ('human','agent','unknown')),
+                    body TEXT NOT NULL DEFAULT '',
+                    quote TEXT NOT NULL DEFAULT '',
+                    modified_at TEXT NOT NULL,
+                    CHECK ((kind = 'note' AND attachment_key IS NULL AND page_index IS NULL
+                                         AND annotation_type IS NULL)
+                        OR (kind = 'annotation' AND attachment_key IS NOT NULL))
+                )
+                """
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS reading_records_parent ON reading_records(parent_key, kind)"
             )
             self.conn.execute(
                 """
@@ -1473,6 +1502,12 @@ class StateLedger:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(attachment_key) DO UPDATE SET
+                        role_sha256 = CASE WHEN attachments.parent_key IS excluded.parent_key
+                            AND attachments.classification != 'deleted' THEN attachments.role_sha256 END,
+                        original_attachment_key = CASE WHEN attachments.parent_key IS excluded.parent_key
+                            AND attachments.classification != 'deleted' THEN attachments.original_attachment_key END,
+                        original_sha256 = CASE WHEN attachments.parent_key IS excluded.parent_key
+                            AND attachments.classification != 'deleted' THEN attachments.original_sha256 END,
                         parent_key = excluded.parent_key,
                         content_type = excluded.content_type,
                         relative_path = excluded.relative_path,
@@ -2268,6 +2303,18 @@ class StateLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def attachment_titles(self, keys: Iterable[str]) -> dict[str, str]:
+        """Look up display titles without loading paths, abstracts, or whole attachment rows."""
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        with self._lock:
+            return dict(self.conn.execute(
+                "SELECT attachment_key, title FROM attachments "
+                "WHERE attachment_key IN (SELECT value FROM json_each(?)) AND title != ''",
+                (json.dumps(keys),),
+            ).fetchall())
+
     def attachment_parents(self, keys: Iterable[str]) -> dict[str, str | None]:
         keys = list(dict.fromkeys(keys))
         if not keys:
@@ -2293,7 +2340,8 @@ class StateLedger:
                 SELECT n.document_id, e.pdf_sha256
                 FROM normalized_artifacts n LEFT JOIN extract_jobs e ON e.job_id=n.extract_job_id
             """).fetchall(), dict(self.conn.execute(
-                "SELECT attachment_key, classification FROM attachments"
+                """SELECT attachment_key, CASE WHEN pdf_role='bilingual' AND classification!='deleted'
+                   THEN 'bilingual' ELSE classification END FROM attachments"""
             ).fetchall())
 
     def document_ids_for_chunks(self, chunk_ids: Iterable[str]) -> dict[str, str]:
@@ -2398,6 +2446,10 @@ class StateLedger:
         now = utc_now()
         payload_json = json.dumps(artifact.get("payload", {}), ensure_ascii=False, sort_keys=True, default=str)
         with self.conn:
+            # isolation_level=None means the context manager alone does not
+            # begin a transaction. A failed new layout must leave the previous
+            # artifact, ordered chunks and FTS rows usable together.
+            self.conn.execute("BEGIN IMMEDIATE")
             self.conn.execute(
                 """
                 INSERT INTO normalized_artifacts(
@@ -2485,6 +2537,7 @@ class StateLedger:
         self,
         document_id: str,
         *,
+        chunk_id: str | None = None,
         chunk_type: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -2496,6 +2549,9 @@ class StateLedger:
             WHERE document_id = ?
         """
         params: list[Any] = [document_id]
+        if chunk_id is not None:
+            query += " AND chunk_id = ?"
+            params.append(chunk_id)
         if chunk_type is not None:
             query += " AND chunk_type = ?"
             params.append(chunk_type)
@@ -2510,6 +2566,7 @@ class StateLedger:
         self,
         query: str,
         *,
+        document_id: str | None = None,
         chunk_type: str | None = None,
         limit: int = 10,
         sort_by: str = "score",
@@ -2530,6 +2587,9 @@ class StateLedger:
                 return {}
             where = f"chunk_id IN ({','.join('?' for _ in chunk_ids)})"
             params: list[Any] = list(chunk_ids)
+            if document_id is not None:
+                where += " AND document_id = ?"
+                params.append(document_id)
             if chunk_type is not None:
                 where += " AND chunk_type = ?"
                 params.append(chunk_type)
@@ -2553,10 +2613,11 @@ class StateLedger:
                         SELECT chunk_id, bm25(chunks_fts) AS rank
                         FROM chunks_fts
                         WHERE chunks_fts MATCH ?
+                        AND (? IS NULL OR document_id = ?)
                         ORDER BY rank
                         LIMIT ?
                         """,
-                        (fts_query, max(limit * 10, limit)),
+                        (fts_query, document_id, document_id, max(limit * 10, limit)),
                     ).fetchall()
                     bm25_scores = {row["chunk_id"]: -float(row["rank"]) for row in fts_rows}
                     chunk_ids = [row["chunk_id"] for row in fts_rows]
@@ -2566,9 +2627,10 @@ class StateLedger:
                         SELECT chunk_id
                         FROM chunks_fts
                         WHERE chunks_fts MATCH ?
+                        AND (? IS NULL OR document_id = ?)
                         LIMIT ?
                         """,
-                        (fts_query, max(limit * 10, limit)),
+                        (fts_query, document_id, document_id, max(limit * 10, limit)),
                     ).fetchall()
                     bm25_scores = {}
                     chunk_ids = [row["chunk_id"] for row in fts_rows]
@@ -2605,6 +2667,9 @@ class StateLedger:
         if chunk_type is not None:
             where_parts.append("chunk_type = ?")
             params.append(chunk_type)
+        if document_id is not None:
+            where_parts.append("document_id = ?")
+            params.append(document_id)
         sql = f"""
             SELECT chunk_id, document_id, chunk_type, chunk_index, text,
                    heading_path_json, prev_chunk_id, next_chunk_id,

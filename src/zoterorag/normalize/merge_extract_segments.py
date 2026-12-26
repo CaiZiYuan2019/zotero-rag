@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 from typing import Any
 
+from .layout import load_layout
 from .markdown import (
     HTML_IMAGE_RE,
     MARKDOWN_IMAGE_RE,
@@ -68,8 +70,8 @@ def merge_extract_segments(
     globally to avoid filename collisions across segments, and rewrites image
     references so they point at the merged ``images/`` directory.
 
-    A ``## Part N`` heading is inserted between segments to preserve boundary
-    information for downstream chunking.
+    DeepSeek layout blocks keep their original page numbers. Markdown-only
+    segments retain the legacy Part heading between uploads.
 
     Args:
         segment_artifact_dirs: Ordered list of segment artifact directories.
@@ -87,14 +89,18 @@ def merge_extract_segments(
 
     global_image_index = 0
     merged_parts: list[str] = []
+    layout = []
+    rich = True
 
-    for segment_index, segment_dir in enumerate(segment_artifact_dirs):
+    for segment_dir in segment_artifact_dirs:
         segment_dir = Path(segment_dir)
         source_md = _find_source_markdown(segment_dir)
         if source_md is None:
             raise FileNotFoundError(f"no markdown file found in segment artifact: {segment_dir}")
 
         markdown_text = source_md.read_text(encoding="utf-8")
+        blocks = load_layout(source_md, markdown_text)
+        rich = rich and blocks is not None
         image_refs = collect_image_references(markdown_text, source_md.parent)
 
         mapping: dict[str, str] = {}
@@ -117,11 +123,24 @@ def merge_extract_segments(
 
         rewritten_text = _rewrite_image_references(markdown_text, mapping)
 
-        if segment_index > 0:
-            merged_parts.append(f"\n\n## Part {segment_index + 1}\n\n")
+        for block in blocks or ():
+            block["markdown"] = _rewrite_image_references(block["markdown"], mapping)
+            if block.get("img_path"):
+                block["img_path"] = mapping[block["img_path"]]
+            layout.append(block)
         merged_parts.append(rewritten_text)
 
-    merged_text = "".join(merged_parts)
+    if rich and layout:
+        merged_text = "\n\n".join(block["markdown"] for block in layout) + "\n"
+        temp = output_dir / "merged_layout.json.tmp"
+        temp.write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, output_dir / "merged_layout.json")
+    else:
+        merged_text = "".join(
+            (f"\n\n## Part {idx + 1}\n\n" if idx else "") + part
+            for idx, part in enumerate(merged_parts)
+        )
+        (output_dir / "merged_layout.json").unlink(missing_ok=True)
     merged_md = output_dir / "merged_full.md"
     # H2: write to a sibling temp file and atomically rename it into place.
     # A crash mid-write then only leaves a .tmp file behind, so the caller's

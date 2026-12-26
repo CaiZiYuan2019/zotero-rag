@@ -157,6 +157,7 @@ class NormalizeMarkdownTests(unittest.TestCase):
             first = text_chunks[0]["text"]
             second = text_chunks[1]["text"]
             # The second chunk should start with some overlap from the first chunk.
+            self.assertIn("sectionA", first)
             self.assertIn("sectionA", second)
             self.assertIn("sectionB", second)
 
@@ -322,7 +323,7 @@ class NormalizeMarkdownTests(unittest.TestCase):
 
     def test_corrupt_image_reports_resize_failure_reason(self) -> None:
         try:
-            from PIL import Image
+            from PIL import Image  # noqa: F401 - check optional decoder availability
         except ImportError:
             self.skipTest("Pillow is not installed")
 

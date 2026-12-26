@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
 
 from tests._support import workspace_tmpdir
 from zoterorag.config import EmbeddingProfile
@@ -9,9 +8,18 @@ from zoterorag.db import StateLedger
 from zoterorag.embeddings import index_normalized_document
 from zoterorag.normalize import normalize_markdown_document
 from zoterorag.pipeline import build_progress_report
+from zoterorag.pipeline.progress import summarize_library
 
 
 class ProgressReportTests(unittest.TestCase):
+    def test_manual_inclusion_cannot_inflate_buildable_count_for_reading_copies(self) -> None:
+        report = summarize_library([
+            {"classification": "included_manual", "pdf_role": "bilingual"},
+            {"classification": "included_auto", "relative_path": "storage:A_zh-CN_dual.pdf"},
+            {"classification": "included_manual", "relative_path": "storage:primary.pdf"},
+        ])
+        self.assertEqual(1, report["buildable_count"])
+
     def test_progress_report_summarizes_local_build_state(self) -> None:
         with workspace_tmpdir("progress-report-") as tmpdir:
             ledger = StateLedger(tmpdir / "state.sqlite")

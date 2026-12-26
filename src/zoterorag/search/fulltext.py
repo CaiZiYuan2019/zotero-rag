@@ -11,6 +11,8 @@ def fulltext_search(
     ledger: StateLedger,
     query: str,
     *,
+    document_id: str | None = None,
+    distinct_documents: bool = False,
     chunk_type: str | None = None,
     limit: int = 10,
     include_duplicate_sources: bool = False,
@@ -32,11 +34,11 @@ def fulltext_search(
     size = max(1, limit)
     while True:
         rows = ledger.search_chunks_fulltext(
-            query, chunk_type=chunk_type, limit=size, sort_by=sort_by, match_mode=match_mode,
+            query, document_id=document_id, chunk_type=chunk_type, limit=size, sort_by=sort_by, match_mode=match_mode,
         )
         identities = document_identities(ledger, (row["document_id"] for row in rows))
         hits = select_hits(ledger, ((r, identities[r["document_id"]]) for r in rows),
-                           limit, include_duplicate_sources)
+                           limit, include_duplicate_sources, distinct_documents=distinct_documents)
         if len(hits) >= limit or len(rows) < size:
             break
         size *= 2

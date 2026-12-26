@@ -9,22 +9,20 @@ from pathlib import Path
 import re
 import shutil
 from tempfile import TemporaryDirectory
-from threading import Lock
 from typing import Any
 
 from filelock import FileLock
 
+from ..pdf_pages import PDF_LOCK as _pdf_lock
 from .base import ExtractArtifact, ExtractJobState
 from .cache import canonical_selected_pages, sha256_file, stable_options_hash
 from .deepseek_converter import convert_pages
+from .segments import PageSegment, compute_page_segments
 
 ENDPOINT_URL = "https://api.deepseek.com/v1/tools/ocr"
 DEFAULT_PURPOSE = "rich_layout_recognition"
 MAX_PAGES = 1000
 MAX_BYTES = 100 * 1024 * 1024
-# PyMuPDF does not support concurrent access even to independent documents.
-# Only local PDF work is serialized; separate OCR requests may run concurrently.
-_pdf_lock = Lock()
 
 
 class DeepSeekOCRError(RuntimeError):
@@ -63,6 +61,41 @@ def _source_indices(selection: str, count: int) -> list[int]:
         if len(pages) > MAX_PAGES:
             raise ValueError("DeepSeek OCR accepts at most 1000 pages per upload")
     return sorted(pages)
+
+
+def plan_deepseek_segments(source: Path, pages: int, page_limit: int) -> list[PageSegment]:
+    """Measure actual subset bytes, including resources shared between pages."""
+    import fitz
+
+    initial = compute_page_segments(pages, min(page_limit, MAX_PAGES))
+    if source.stat().st_size <= MAX_BYTES and len(initial) == 1:
+        return initial
+    result: list[PageSegment] = []
+    with _pdf_lock, fitz.open(source) as doc, TemporaryDirectory(prefix="ds-size-") as directory:
+        if not doc.is_pdf or doc.needs_pass or doc.page_count != pages:
+            raise ValueError("Cannot verify DeepSeek segment coverage")
+        trial = Path(directory) / "subset.pdf"
+
+        def add(first: int, last: int) -> None:
+            with fitz.open() as part:
+                part.insert_pdf(doc, from_page=first, to_page=last)
+                part.save(trial, garbage=4, deflate=True)
+            size = trial.stat().st_size
+            trial.unlink()
+            if size <= MAX_BYTES:
+                result.append(PageSegment(len(result), f"{first + 1}-{last + 1}", last - first + 1))
+            elif first == last:
+                raise ValueError(f"PDF page {first + 1} exceeds DeepSeek upload size limit")
+            else:
+                mid = (first + last) // 2
+                add(first, mid)
+                add(mid + 1, last)
+
+        start = 0
+        for segment in initial:
+            add(start, start + segment.page_count - 1)
+            start += segment.page_count
+    return result
 
 
 def _prepare_upload(source: Path, upload: Path, selection: str, source_hash: str) -> list[int]:
@@ -114,6 +147,25 @@ def _checked_pages(body: Any, purpose: str, count: int) -> list[dict]:
             raise DeepSeekOCRError("Invalid DeepSeek OCR page result")
         seen.add(idx)
     return sorted(pages, key=lambda p: p["index"])
+
+
+def _verify_page_content(pages: list[dict], doc: Any, indices: list[int]) -> None:
+    """Reject silent omissions on born-digital and image-only pages alike."""
+    if doc.page_count != len(indices):
+        raise DeepSeekIncompleteResult("OCR page map does not match upload")
+    missing = []
+    for page in pages:
+        if page["text"].strip():
+            continue
+        pdf_page = doc[page["index"]]
+        has_scan = any(
+            (box[2] - box[0]) * (box[3] - box[1]) >= pdf_page.rect.get_area() / 2
+            for box in (image["bbox"] for image in pdf_page.get_image_info())
+        )
+        if has_scan or len(pdf_page.get_text().strip()) >= 80:
+            missing.append(indices[page["index"]] + 1)
+    if missing:
+        raise DeepSeekIncompleteResult(f"Empty OCR for nonempty source pages {missing}")
 
 
 class DeepSeekOCRProvider:
@@ -236,6 +288,7 @@ class DeepSeekOCRProvider:
             with TemporaryDirectory(dir=output, prefix=".convert-") as staging:
                 stage = Path(staging)
                 with _pdf_lock, fitz.open(upload) as doc:
+                    _verify_page_content(pages, doc, indices)
                     convert_pages(pages, doc, indices, stage, dpi)
                 extract_dir.mkdir(exist_ok=True)
                 images_dir = extract_dir / "images"

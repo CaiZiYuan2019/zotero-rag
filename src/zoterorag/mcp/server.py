@@ -32,6 +32,9 @@ from ..inspect_tools import PRESETS, inspect_db, inspect_json
 from .tools import (
     McpToolContext,
     default_config_path,
+    zotero_rag_check_parent,
+    zotero_rag_plan_reading_record,
+    zotero_rag_search_reading_records,
     zotero_rag_get_document,
     zotero_rag_list_collections,
     zotero_rag_list_models,
@@ -45,9 +48,61 @@ from .tools import (
 SERVER_NAME = "zoterorag"
 SERVER_VERSION = "0.1.0"
 
+ITEM_KEY = {"type": "string", "pattern": "^[A-Z0-9]{8}$"}
+PAGE = {"type": "integer", "minimum": 1, "description": "One-based physical PDF page."}
+COORDINATE = {"type": "number", "minimum": 0, "maximum": 1}
+
+EVIDENCE_OPTIONS = {
+    "distinct_documents": {
+        "type": "boolean", "default": False,
+        "description": "Discover papers with one best hit per document before top_k. Then use document_id without this flag to read evidence.",
+    },
+    "document_id": {
+        "type": "string", "minLength": 1,
+        "description": "Restrict search to a single document_id before top_k. Use the ID returned by a previous search, not a parent item key.",
+    },
+    "context_chars": {
+        "type": "integer", "minimum": 1024,
+        "description": "Optional character limit on the whole JSON response. Returns compact text hits with a shared documents map. For broad evidence use top_k=20 and 40000 for text or 15000 for figures. Omit for full results. Requires image_return='none'.",
+    },
+    "preview_chars": {
+        "type": "integer", "minimum": 80,
+        "description": "Optional text limit per hit in compact mode. Read truncated evidence via zotero_rag_get_document with document_id and chunk_id.",
+    },
+}
+
 # JSON Schema for each exposed tool.  Keep these in sync with the signatures in
 # ``zoterorag.mcp.tools``.
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "zotero_rag_check_parent": {
+        "type": "object", "additionalProperties": False, "required": ["parent_key"],
+        "properties": {"parent_key": ITEM_KEY},
+    },
+    "zotero_rag_search_reading_records": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "parent_key": ITEM_KEY, "attachment_key": ITEM_KEY, "page": PAGE,
+            "record_key": {**ITEM_KEY, "description": "Expand exactly one note or annotation in full."},
+            "query": {"type": "string", "description": "Literal substring in a note, comment or selection."},
+            "kind": {"type": "string", "enum": ["note", "annotation"]},
+            "origin": {"type": "string", "enum": ["human", "agent", "unknown"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+        },
+    },
+    "zotero_rag_plan_reading_record": {
+        "type": "object", "additionalProperties": False, "required": ["parent_key", "text"],
+        "properties": {
+            "parent_key": ITEM_KEY, "attachment_key": ITEM_KEY, "page": PAGE,
+            "text": {"type": "string", "minLength": 1, "description": "Short note or comment. [AI] is added automatically."},
+            "selection": {"type": "string", "description": "Unique literal PDF text for highlight or underline."},
+            "underline": {"type": "boolean"},
+            "note": {"type": "array", "minItems": 2, "maxItems": 2, "items": COORDINATE,
+                     "description": "Verified sticky-note point [x,y] normalized from the top left."},
+            "rect": {"type": "array", "minItems": 4, "maxItems": 4, "items": COORDINATE,
+                     "description": "Verified normalized area [x,y,width,height] from the top left."},
+        },
+    },
     "zotero_rag_inspect_state": {
         "type": "object", "additionalProperties": False,
         "properties": {"view": {"type": "string", "enum": ["schema", *PRESETS]},
@@ -122,6 +177,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "zotero_rag_search_text": {
         "type": "object",
         "properties": {
+            **EVIDENCE_OPTIONS,
             "query": {"type": "string", "description": "Search query."},
             "profile_name": {
                 "type": "string",
@@ -152,6 +208,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "zotero_rag_search_multimodal": {
         "type": "object",
         "properties": {
+            **EVIDENCE_OPTIONS,
             "query_text": {"type": "string", "description": "Text query."},
             "include_duplicate_sources": {"type": "boolean", "default": False},
             "query_image": {
@@ -191,6 +248,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "document_id": {"type": "string"},
+            "chunk_id": {"type": "string", "description": "Read exactly this hit in the document, including its neighbor IDs."},
             "include_chunks": {"type": "boolean", "default": True},
             "chunk_type": {"type": "string"},
             "limit": {"type": "integer", "default": 20},
@@ -206,6 +264,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
+    "zotero_rag_check_parent": "Read-only. Compare a live Zotero parent and PDFs with SQLite and the RAG scan. Never scans, writes, or ingests.",
+    "zotero_rag_search_reading_records": "Use only when explicitly asked for notes or annotations. Reads a local snapshot. Reading records are personal commentary, never paper evidence. Use parent_item_key from a result as parent_key.",
+    "zotero_rag_plan_reading_record": "Dry run only. Plan a new [AI] child note, or an explicitly requested annotation on a verified PDF. Do not guess coordinates. Never creates or updates anything.",
     "zotero_rag_inspect_state": "Inspect the local ledger via a fixed read-only view.",
     "zotero_rag_inspect_json": "Inspect supplied JSON at a dotted path, including numeric list indices.",
     "zotero_rag_status": "Return ZoteroRAG runtime status, state summary, and ingest progress.",
@@ -219,6 +280,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 }
 
 TOOL_FUNCTIONS: dict[str, Any] = {
+    "zotero_rag_check_parent": zotero_rag_check_parent,
+    "zotero_rag_search_reading_records": zotero_rag_search_reading_records,
+    "zotero_rag_plan_reading_record": zotero_rag_plan_reading_record,
     "zotero_rag_inspect_state": lambda context, view="schema", limit=20: inspect_db(
         context.config.paths.state_db, view, limit),
     "zotero_rag_inspect_json": lambda context, data, path="", limit=20: inspect_json(data, path, limit),

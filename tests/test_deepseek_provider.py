@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests._support import workspace_tmpdir
+from tests.test_cli import run_main, write_config
+from zoterorag.config import load_config
 from zoterorag.db import StateLedger
 from zoterorag.extractors.manager import ExtractionManager, ExtractionRequest
 from zoterorag.normalize.markdown import normalize_markdown_document
@@ -15,7 +17,9 @@ from zoterorag.extractors.deepseek import (
     DeepSeekIncompleteResult,
     DeepSeekOCRError,
     DeepSeekOCRProvider,
+    plan_deepseek_segments,
 )
+from zoterorag.extractors.replay import replay_deepseek
 from zoterorag.normalize.merge_extract_segments import merge_extract_segments
 
 try:
@@ -59,6 +63,94 @@ class DeepSeekProviderTests(unittest.TestCase):
 
     def fetch(self, job, **options):
         return self.provider.download(job, self.cache, source_pdf=self.source, options=options)
+
+    def test_whole_pdf_and_byte_limited_subsets(self):
+        with patch("zoterorag.extractors.deepseek.MAX_BYTES", self.source.stat().st_size):
+            self.assertEqual("", plan_deepseek_segments(self.source, 4, 1000)[0].selected_pages)
+        by_page = plan_deepseek_segments(self.source, 4, 3)
+        self.assertEqual(["1-3", "4-4"], [s.selected_pages for s in by_page])
+        sizes = []
+        with fitz.open(self.source) as pdf:
+            for start in range(4):
+                with fitz.open() as part:
+                    part.insert_pdf(pdf, from_page=start, to_page=start)
+                    sizes.append(len(part.tobytes(garbage=4, deflate=True)))
+        with patch("zoterorag.extractors.deepseek.MAX_BYTES", max(sizes) + 8):
+            chunks = plan_deepseek_segments(self.source, 4, 1000)
+            self.assertEqual(["1-1", "2-2", "3-3", "4-4"], [s.selected_pages for s in chunks])
+            for i, chunk in enumerate(chunks):
+                self.cache = self.root / f"limited-{i}"
+                self.client.post.return_value.json.return_value = result([page(0)])
+                self.fetch(self.job(chunk.selected_pages))
+                self.assertLessEqual((self.cache / "upload.pdf").stat().st_size, max(sizes) + 8)
+        with patch("zoterorag.extractors.deepseek.MAX_BYTES", 1):
+            with self.assertRaisesRegex(ValueError, "page 1 exceeds"):
+                plan_deepseek_segments(self.source, 4, 1000)
+
+    def test_service_page_limit(self):
+        book = self.root / "book.pdf"
+        with fitz.open() as doc:
+            for _ in range(1001):
+                doc.new_page(width=20, height=20)
+            doc.save(book)
+        self.assertEqual(["1-1000", "1001-1001"], [s.selected_pages for s in plan_deepseek_segments(book, 1001, 2000)])
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            plan_deepseek_segments(book, 1002, 1000)
+
+    def test_empty_ocr_on_nonempty_native_or_scan_page_is_retained(self):
+        self.source = self.root / "nonempty.pdf"
+        with fitz.open() as doc:
+            p = doc.new_page()
+            p.insert_text((20, 30), "A real text layer. " * 8, fontsize=5)
+            scan = p.get_pixmap()
+            p = doc.new_page()
+            p.insert_image(p.rect, pixmap=scan)
+            doc.new_page()
+            doc.save(self.source)
+        self.client.post.return_value.json.return_value = result([page(i, " ") for i in range(3)])
+        for _ in range(2):
+            with self.assertRaisesRegex(DeepSeekIncompleteResult, r"pages \[1, 2\]"):
+                self.fetch(self.job())
+        self.client.post.assert_called_once()
+        self.assertTrue((self.cache / "response.json").exists())
+        self.assertFalse((self.cache / "extract/full.md").exists())
+
+    def test_unique_caption_recovered_from_native_text_when_only_doi_remains(self):
+        self.source = self.root / "native.pdf"
+        with fitz.open() as doc:
+            p = doc.new_page()
+            p.insert_text((10, 50), "Fig 4. Native caption missing from OCR")
+            doc.save(self.source)
+        self.client.post.return_value.json.return_value = result([
+            page(0, marker("image") + marker("text", "doi:10.1234/example.g004"))
+        ])
+        self.fetch(self.job(), dpi=72)
+        blocks = json.loads((self.cache / "extract/deepseek_content_list.json").read_bytes())
+        self.assertEqual("pdf_text_layer", blocks[1]["source"])
+        self.assertTrue(blocks[1]["text"].startswith("Fig 4. Native"))
+
+    def test_offline_replay_requires_exact_hash_complete_source_and_new_output(self):
+        dirs = []
+        for i, selection in enumerate(["3-4", "1-2"]):
+            self.cache = self.root / f"cache-{i}"
+            self.client.post.return_value.json.return_value = result([page(0, f"start {selection}"), page(1)])
+            self.fetch(self.job(selection))
+            dirs.append(self.cache)
+        target = self.root / "replayed"
+        with self.assertRaisesRegex(DeepSeekIncompleteResult, "Missing source pages"):
+            replay_deepseek(self.source, dirs[:1], target, "doc")
+        with self.assertRaisesRegex(ValueError, "Duplicate source page"):
+            replay_deepseek(self.source, dirs + dirs, target, "doc")
+        out = replay_deepseek(self.source, dirs, target, "doc")
+        self.assertEqual(4, json.loads((target / "replay.json").read_bytes())["pages"])
+        self.assertTrue(out.chunks[0]["text"].startswith("start 1-2"))
+        self.assertEqual(4, out.chunks[0]["metadata"]["page_end"])
+        with self.assertRaises(FileExistsError):
+            replay_deepseek(self.source, dirs, target, "doc")
+        (dirs[0] / "upload.pdf").write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            replay_deepseek(self.source, dirs, self.root / "again", "doc")
+        self.assertEqual(2, self.client.post.call_count)
 
     def test_rich_subset_matches_wire_pdf_crops_and_merge(self):
         text = (
@@ -120,6 +212,45 @@ class DeepSeekProviderTests(unittest.TestCase):
         self.assertEqual(1, len(normalized.images))
         self.assertTrue(any("sample" in c["text"] for c in normalized.chunks))
         self.assertTrue(all("<!-- page" not in c["text"] for c in normalized.chunks))
+
+    def test_readonly_budget_dedup_and_cache_validation(self):
+        config = write_config(self.root)
+        paths = load_config(config).paths
+        ledger = StateLedger(paths.state_db)
+        self.addCleanup(ledger.close)
+        row = dict(parent_key="PARENT01", content_type="application/pdf", file_path=str(self.source),
+                   file_exists=True, classification="included_auto", relative_path="storage:paper.pdf")
+        ledger.upsert_attachments([
+            dict(row, attachment_key="SOURCE01"), dict(row, attachment_key="SOURCE02"),
+            {**row, "attachment_key": "DUAL0001", "classification": "included_manual",
+             "relative_path": "storage:paper_zh-CN_dual.pdf"},
+            {**row, "attachment_key": "NOPDF001", "file_path": None, "file_exists": False},
+        ])
+        args = ["--config", str(config), "ocr-plan", "--details", "--price-per-1000", "2"]
+        code, report = run_main(args)
+        self.assertEqual(0, code)
+        self.assertEqual({"pages": 8, "requests": 2, "files": 2, "cny": 0.016}, report["attachments"])
+        self.assertEqual(report["unique_pdfs"], report["uncached_unique_pdfs"])
+        self.assertEqual(4, report["unique_pdfs"]["pages"])
+        self.assertEqual(2, len(report["skipped"]))
+        self.assertFalse(ledger.list_jobs())
+        self.assertFalse(ledger.list_extract_jobs())
+        manager = ExtractionManager(ledger=ledger, provider=self.provider, cache_dir=self.cache)
+        self.client.post.return_value.json.return_value = result([page(i, "content") for i in range(2)])
+        for selection in ("1-2", "3-4"):
+            extracted = manager.ensure_extraction(ExtractionRequest(
+                input_file=self.source, selected_pages=selection, selected_page_count=2, attachment_key="SOURCE01"))
+            report = run_main(args)[1]
+            self.assertEqual(int(selection == "3-4"), report["verified_cached_pdfs"])
+        self.assertEqual(0, report["uncached_unique_pdfs"]["pages"])
+        self.assertEqual(2, len(report["files"][0]["verified_cache_dirs"]))
+        (Path(extracted.job["artifact_dir"]) / "response.json").write_text("{}", encoding="utf-8")
+        _, report = run_main([*args, "--zotero-key", "SOURCE01"])
+        self.assertEqual(4, report["uncached_unique_pdfs"]["pages"])
+        self.assertEqual(["SOURCE01"], report["rejected_caches"])
+        self.assertEqual(2, self.client.post.call_count)
+        self.assertFalse(ledger.list_jobs())
+        self.assertEqual(1, run_main([*args, "--price-per-1000", "nan"])[0])
 
     def test_manager_records_permanent_truncation(self):
         self.client.post.return_value.json.return_value = result([page(0, reason="length")])

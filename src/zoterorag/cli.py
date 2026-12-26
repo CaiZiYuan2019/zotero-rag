@@ -9,6 +9,7 @@ from typing import Any
 
 from .backup import create_backup, plan_restore_backup, resolve_backup_manifest, restore_backup, verify_manifest_files
 from .api.server import serve_api, validate_serve_access
+from .config import load_config
 from .diagnostics import run_runtime_diagnostics
 from .documents import get_document, list_documents
 from .embeddings import EmbeddingProvider, StubEmbeddingProvider, index_normalized_document, search_vector_index
@@ -51,6 +52,9 @@ from .search import (
 )
 from .search.results import RerankNotSupportedError
 from .zotero import ZoteroShadow
+from .zotero import reading_cli
+from .zotero.reading import with_hints
+from .zotero.roles import require_body_source
 
 
 _ENV_BASENAME_ALLOWLIST = frozenset({".env"})
@@ -107,6 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     from . import inspect_tools
     sub = parser.add_subparsers(dest="command", required=True)
     inspect_tools.register(sub)
+    reading_cli.register(sub)
+    budget = sub.add_parser("ocr-plan", help="Estimate DeepSeek OCR requests and cost against the current scan, read-only.")
+    budget.add_argument("--zotero-key", help="Optional attachment or parent key.")
+    budget.add_argument("--price-per-1000", default="1.5", help="Assumed CNY per 1,000 successful pages.")
+    budget.add_argument("--details", action="store_true", help="Include PDF hashes, page ranges and replayable cache directories.")
 
     sub.add_parser("init-state", help="Create runtime directories and initialize state.sqlite.")
     sub.add_parser("status", help="Show runtime and state status.")
@@ -174,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_start = ingest_sub.add_parser("start", help="Create a non-executing ingest plan in the state ledger.")
     ingest_start.add_argument("--mode", choices=("incremental", "full"), default="incremental")
     ingest_start.add_argument("--zotero-key", default=None)
+    ingest_start.add_argument("--checked-parent", help="Check the specified PDF under this live parent and pin its hash for resume.")
     ingest_start.add_argument("--text-only", action="store_true")
     ingest_start.add_argument(
         "--execute",
@@ -221,6 +231,7 @@ def build_parser() -> argparse.ArgumentParser:
     documents_show = documents_sub.add_parser("show")
     documents_show.add_argument("document_id")
     documents_show.add_argument("--chunks", action="store_true")
+    documents_show.add_argument("--chunk-id")
     documents_show.add_argument("--chunk-type", default=None, choices=("text", "image"))
     documents_show.add_argument("--limit", type=int, default=20)
     documents_show.add_argument("--consumer", default="manual", choices=("manual", "llm_text", "llm_multimodal"))
@@ -246,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     search_fulltext = sub.add_parser("search-fulltext", help="Search normalized fulltext chunks without embeddings.")
     search_fulltext.add_argument("--include-duplicate-sources", action="store_true")
     search_fulltext.add_argument("query")
+    search_fulltext.add_argument("--document-id")
+    search_fulltext.add_argument("--distinct-documents", action="store_true")
     search_fulltext.add_argument("--chunk-type", default=None, choices=("text", "image"))
     search_fulltext.add_argument("--limit", type=int, default=10)
     search_fulltext.add_argument("--consumer", default="llm_text", choices=("manual", "llm_text", "llm_multimodal"))
@@ -363,6 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     def _add_search_args(parser: argparse.ArgumentParser, *, default_mode: str, default_consumer: str) -> None:
         parser.add_argument("query")
+        parser.add_argument("--document-id")
+        parser.add_argument("--distinct-documents", action="store_true")
         parser.add_argument("--mode", choices=("text", "multimodal"), default=default_mode)
         parser.add_argument("--profile", default=None)
         parser.add_argument("--include-duplicate-sources", action="store_true")
@@ -401,9 +416,43 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "reading":
+        return reading_cli.execute(args, emit)
+    if args.command == "ocr-plan":
+        from .extractors.audit import ocr_plan
+
+        try:
+            emit(ocr_plan(load_config(args.config), zotero_key=args.zotero_key,
+                          price_per_1000=args.price_per_1000, details=args.details))
+        except (OSError, ValueError, sqlite3.Error, ImportError) as exc:
+            emit({"ok": False, "error": str(exc)})
+            return 1
+        return 0
     if args.command in {"inspect-json", "inspect-sqlite", "inspect-duplicates", "find-lines"}:
         from . import inspect_tools
         return inspect_tools.execute(args)
+    # Server entrypoints own their runtime and close it on shutdown.
+    if args.command == "serve":
+        preflight = validate_serve_access(load_config(args.config), host=args.host)
+        if args.check:
+            emit({"serve": {**preflight, "port": args.port or preflight["port"]}})
+            return 0 if preflight["ok"] else 1
+        if not preflight["ok"]:
+            emit({"ok": False, "error": preflight["error"], "serve": preflight})
+            return 1
+        try:
+            serve_api(args.config, host=args.host, port=args.port)
+        except RuntimeError as exc:
+            emit({"ok": False, "error": str(exc)})
+            return 1
+        return 0
+
+    if args.command == "mcp":
+        from .mcp.server import main as mcp_main
+
+        mcp_main(config_path=args.config)
+        return 0
+
     try:
         config, ledger = initialize_runtime(args.config)
     except sqlite3.OperationalError as exc:
@@ -426,29 +475,6 @@ def main(argv: list[str] | None = None) -> int:
                     "runtime": config_as_public_dict(config),
                 }
             )
-            return 0
-
-        if args.command == "serve":
-            preflight = validate_serve_access(config, host=args.host)
-            if args.check:
-                emit({"serve": {**preflight, "port": args.port or preflight["port"]}})
-                return 0 if preflight["ok"] else 1
-            if not preflight["ok"]:
-                emit({"ok": False, "error": preflight["error"], "serve": preflight})
-                return 1
-            try:
-                ledger.close()
-                serve_api(args.config, host=args.host, port=args.port)
-            except RuntimeError as exc:
-                emit({"ok": False, "error": str(exc)})
-                return 1
-            return 0
-
-        if args.command == "mcp":
-            ledger.close()
-            from .mcp.server import main as mcp_main
-
-            mcp_main(config_path=args.config)
             return 0
 
         if args.command == "doctor":
@@ -542,6 +568,8 @@ def main(argv: list[str] | None = None) -> int:
                     kwargs: dict[str, Any] = dict(
                         mode=args.mode,
                         zotero_key=args.zotero_key,
+                        checked_parent=args.checked_parent,
+                        paths=config.paths,
                         include_multimodal=not args.text_only,
                         execute=args.execute,
                     )
@@ -573,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
             if args.ingest_command == "resume":
                 try:
-                    kwargs: dict[str, Any] = dict(job_id=args.job_id, reason=args.reason, execute=args.execute)
+                    kwargs: dict[str, Any] = dict(job_id=args.job_id, reason=args.reason, execute=args.execute, paths=config.paths)
                     if args.execute:
                         env_path = _resolve_env_path(args.env, project_root)
                         kwargs["embedding_env_path"] = env_path
@@ -639,26 +667,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "documents":
             if args.documents_command == "list":
-                emit(
-                    {
-                        "documents": list_documents(
-                            ledger,
-                            limit=args.limit,
-                            include_metadata_only=not args.normalized_only,
-                        )
-                    }
-                )
+                documents = list_documents(ledger, limit=args.limit, include_metadata_only=not args.normalized_only)
+                emit(with_hints(ledger, {"documents": documents}))
                 return 0
             if args.documents_command == "show":
                 document = get_document(
                     ledger,
                     args.document_id,
-                    include_chunks=args.chunks,
+                    include_chunks=args.chunks or bool(args.chunk_id),
+                    chunk_id=args.chunk_id,
                     chunk_type=args.chunk_type,
                     limit=args.limit,
                     consumer=args.consumer,
                 )
-                emit({"document": document})
+                emit(with_hints(ledger, {"document": document}))
                 return 0 if document is not None else 1
 
         if args.command == "search-metadata":
@@ -688,13 +710,15 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 emit({"ok": False, "error": str(exc)})
                 return 1
-            emit({"results": results})
+            emit(with_hints(ledger, {"results": results}))
             return 0
 
         if args.command == "search-fulltext":
             try:
                 results = fulltext_search(
                     ledger,
+                    document_id=args.document_id,
+                    distinct_documents=args.distinct_documents,
                     include_duplicate_sources=args.include_duplicate_sources,
                     query=args.query,
                     chunk_type=args.chunk_type,
@@ -711,7 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 emit({"ok": False, "error": str(exc)})
                 return 1
-            emit({"results": results})
+            emit(with_hints(ledger, {"results": results}))
             return 0
 
         if args.command == "list-collections":
@@ -736,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             except (RerankNotSupportedError, ValueError) as exc:
                 emit({"ok": False, "error": str(exc)})
                 return 1
-            emit({"results": results})
+            emit(with_hints(ledger, {"results": results}))
             return 0
 
         if args.command == "resync-metadata":
@@ -843,16 +867,22 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "normalize":
             if args.normalize_command == "markdown":
+                try:
+                    require_body_source(ledger, args.attachment_key or args.document_id)
+                except (OSError, ValueError) as exc:
+                    emit({"ok": False, "error": str(exc)})
+                    return 1
                 result = normalize_markdown_document(
                     source_markdown=args.markdown,
                     output_root=config.paths.normalized_dir,
                     document_id=args.document_id,
                     attachment_key=args.attachment_key,
                     extract_job_id=args.extract_job_id,
+                    layout_target=config.extract.layout_target,
+                    layout_overlap=config.extract.layout_overlap,
                 )
                 artifact = result.ledger_artifact()
-                ledger.upsert_normalized_artifact(artifact)
-                ledger.replace_document_chunks(result.document_id, result.chunks)
+                ledger.upsert_artifact_and_chunks(artifact, result.chunks)
                 emit(
                     {
                         "artifact": ledger.get_normalized_artifact(result.document_id),
@@ -974,6 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
                 profile = select_profile(ledger, profile_name=args.profile, mode=args.mode)
                 provider = _embedding_provider(profile, args, project_root)
                 results = search_vector_index(
+                    document_id=args.document_id,
+                    distinct_documents=args.distinct_documents,
                     include_duplicate_sources=args.include_duplicate_sources,
                     ledger=ledger,
                     vector_store_dir=config.paths.vector_store_dir,
@@ -994,7 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
             except (FileNotFoundError, KeyError, RuntimeError, ValueError, RerankNotSupportedError) as exc:
                 emit({"ok": False, "error": str(exc)})
                 return 1
-            emit({"results": results})
+            emit(with_hints(ledger, {"results": results}))
             return 0
 
         if args.command == "inspect-shadow":

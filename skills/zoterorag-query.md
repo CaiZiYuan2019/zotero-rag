@@ -27,6 +27,13 @@
 
 主代理和各子代理只用项目台账、已有书目元数据副本、解析文档及其图像。`document.md` 是解析文本。源 Zotero 库和原始 PDF 仅供用户本人手工阅读、核对或写作。若用户未提及，默认跳过 `report/` 中的内容。
 
+## 原文查证和阅读记录
+
+- 搜索多篇时可加 `--distinct-documents`，找到目标后去掉它，传 `--document-id <ID>` 在该文献内重新检索。用 `documents show <ID> --chunk-id <CHUNK> --consumer llm_text` 回取完整块。保留物理页范围，缺页码时不猜。
+- 接入项目 MCP 时可用 `distinct_documents`、`document_id` 和 `context_chars`。正文前 20 条先试 40,000 字符，图文需查时另取前 20 条 15,000 字符，`image_return=none`。长旧块可分别用 `preview_chars=2400` 和 `600`。截断内容按块回取，标题和节名用于定位。
+- 默认只提示 `reading_hints` 中的计数。用户明确询问笔记或批注时，再通过 `reading search --parent-key <KEY>` 或 `zotero_rag_search_reading_records` 读取本地快照。以批注来源附件为准，个人看法与论文原文分开。单纯检索不产生笔记，不刷新或入库。
+- 另行请求接入、入库或记录时，按[手动检查与新增流程](../docs/ZOTERO_READING_RECORDS.md)处理。默认新建简短的 `[AI]` 条目子笔记，文内批注需明确附件和定位。不得将双语件用于 OCR。
+
 ## 标准查询流程
 
 ### 步骤 0：查看已入库的集合（按需）

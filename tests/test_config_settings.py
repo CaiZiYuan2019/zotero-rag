@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 from tests._support import workspace_tmpdir
-from zoterorag.config import EmbeddingProfile, ExtractConfig, IngestConfig, ServerConfig, VectorsConfig, load_config
+from zoterorag.config import EmbeddingProfile, ExtractConfig, IngestConfig, VectorsConfig, load_config
 from zoterorag.runtime import config_as_public_dict, vector_store_path_for_profile
 
 

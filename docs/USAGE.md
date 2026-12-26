@@ -21,7 +21,7 @@
 ### 1.1 系统要求
 
 - Python >= 3.11
-- Zotero 7.x（本地安装，作为只读数据源）
+- Zotero Desktop 本地安装。扫描只读 SQLite，个人库阅读功能已在 Zotero 10.0.8 的 Local API 上验证。详见[接入、阅读与迁移方案](ZOTERO_READING_RECORDS.md)。
 - Conda 环境（推荐，项目默认使用 `.conda`）
 
 ### 1.2 安装
@@ -82,7 +82,9 @@ require_api_token = true                          # 是否要求 token 鉴权
 [extract]
 provider = "deepseek"                              # 新任务可选 deepseek 或 mineru
 deepseek_concurrency = 15                          # 同一文档内并发处理的 DeepSeek 分段上限
-deepseek_pages_per_request = 8                     # 开启自动分段时每次 DeepSeek 请求的页数
+deepseek_pages_per_request = 1000                  # 同时检查实际上传大小不超过 100 MiB
+layout_target = 512                                # 新版 DeepSeek 布局的正文目标长度，按字符估算
+layout_overlap = 64                                # 连续正文的重叠目标
 split_large_pdfs = true                           # 是否自动拆分超大 PDF
 max_pages_per_extraction = 200                    # 单次 MinerU 转换的最大页数
 job_max_lifetime_seconds = 21600                  # 单个提取任务总寿命上限（秒，自 submitted_at 起算）
@@ -224,6 +226,9 @@ zoterorag --config path/to/config.toml <command>
 | `progress` | 详细建库进度 | 无 |
 | `shadow-copy` | 创建 Zotero 影子副本 | 无 |
 | `scan` | 影子复制 + 扫描分类 | 无 |
+| `reading check/refresh/role/search/get` | 实时对照、刷新阅读快照、确认 PDF 角色或查询 | 本地 |
+| `reading note/annotate` | 新增计划，显式 `--execute` 时调用本机 Zotero CLI 并回读 | 本地 |
+| `ocr-plan` | 只读估算页数、请求、费用与可重放缓存 | 无 |
 | `providers status` | 检查外部 API 配置 | 无 |
 | `models list/activate` | 管理 embedding 配置文件 | 无 |
 | `vectors list/verify` | 查看/校验向量索引 | 无 |
@@ -297,14 +302,14 @@ zoterorag scan --limit 10
 | `report_only` | Word/HTML/非PDF附件 | 不参与建库，仅报告 |
 | `orphan_metadata_only` | 无父条目 PDF | 默认不转换 |
 | `missing_file` | 文件不存在 | 标记缺失 |
-| `included_manual` | 人工纳入 | 进入 ingest |
+| `included_manual` | 人工纳入 | 仍检查 PDF 角色 |
 | `excluded_manual` | 人工排除 | 不参与建库 |
 
 **翻译 PDF 自动检测规则：**
 - 强信号（文件名匹配）：`_zh-CN_dual.pdf`, `dual.pdf`, `_dual`, `双语`, `中英对照`, `Scholaread`
 - 弱信号：`Immersive`, `沉浸式`（不单独触发排除，仅标记）
 - 同一条目有普通 PDF + 双语 PDF：默认普通 PDF 建库，双语 PDF 进入 review
-- 只有双语 PDF：允许人工纳入，建库后标记 `source_quality=translated_pdf_only`
+- 只有双语 PDF 时，可刷新和检索阅读记录，待原版到位后再入正文。确认 `bilingual` 后，即使人工审核为纳入也会被阻止。
 
 #### 步骤 2：人工审核
 
@@ -316,19 +321,26 @@ zoterorag review list
 zoterorag review explain --attachment-key <KEY>
 
 # 手动纳入/排除
-zoterorag review include --attachment-key <KEY> --reason "这是唯一版本，原文不可得"
+zoterorag review include --attachment-key <KEY> --reason "已核对确为原件"
 zoterorag review exclude --attachment-key <KEY> --reason "确认是低质量机翻PDF"
 
-# 人工审核优先级高于关键词规则
+# 角色独立于审核。先确认原件，再按需配对同版同页的双语件
+zoterorag reading role --attachment-key <PDF_KEY> --role original
+zoterorag reading role --attachment-key <DUAL_KEY> --role bilingual --original-attachment-key <PDF_KEY>
 ```
 
 #### 步骤 3：制定建库计划
 
 ```bash
-# 增量模式（默认）：只处理新增/变更的文档
+# 单篇先检查，再为选定原版生成计划。遇到 waiting_for_sqlite 时稍后复查
+zoterorag reading check --parent-key <PARENT_KEY>
+zoterorag ocr-plan --zotero-key <PDF_KEY> --details
+zoterorag ingest start --zotero-key <PDF_KEY> --checked-parent <PARENT_KEY>
+
+# 批量增量模式
 zoterorag ingest start --mode incremental
 
-# 全量重建：所有文档重新走完整流水线
+# 全量计划仍可能复用已有缓存，独立重建见阅读与迁移方案
 zoterorag ingest start --mode full
 
 # 只看某篇文档
@@ -403,19 +415,19 @@ zoterorag jobs list --kind ingest --status running
 zoterorag jobs list --kind ingest --status interrupted
 
 # 暂停/恢复/取消
-zoterorag ingest pause --job-id <JOB_ID>
-zoterorag ingest resume --job-id <JOB_ID>
-zoterorag ingest cancel --job-id <JOB_ID>
+zoterorag ingest pause <JOB_ID>
+zoterorag ingest resume <JOB_ID>
+zoterorag ingest cancel <JOB_ID>
 
 # 查看所有作业
 zoterorag jobs list
-zoterorag jobs show --job-id <JOB_ID>
+zoterorag jobs show <JOB_ID>
 ```
 
 **恢复方式：**
 
-- `zoterorag ingest resume --job-id <JOB_ID>`：只重建计划（job 置回 planned），不执行。
-- `zoterorag ingest resume --job-id <JOB_ID> --execute`：在原 job 上接管并真正执行，checkpoint 会跳过已完成的文档。可从 planned / paused / interrupted / failed / completed_with_errors / blocked 状态恢复；已 completed / cancelled 的 job 请改用 `ingest start`。
+- `zoterorag ingest resume <JOB_ID>`：只重建计划（job 置回 planned），不执行。
+- `zoterorag ingest resume <JOB_ID> --execute`：在原 job 上接管并真正执行，checkpoint 会跳过已完成的文档。可从 planned / paused / interrupted / failed / completed_with_errors / blocked 状态恢复；已 completed / cancelled 的 job 请改用 `ingest start`。
 - 重新 `zoterorag ingest start --execute`：创建一个新 job，但已写入 checkpoint 的文档不会重复处理，也不会重复调用已完成的 API。
 
 **注意：** ingest/reembed 的执行入口共用一把 runner 文件锁（`data/state/ingest_runner.lock`）：锁被持有说明有活进程在跑，新任务会被拒绝；锁空闲时残留的 `created`/`running` job 会被自动标记为 `interrupted`（死进程残留），因此崩溃后直接重新 start 或 resume --execute 都是安全的。
@@ -434,7 +446,7 @@ zoterorag jobs show --job-id <JOB_ID>
 
 **超大 PDF 分片续传：**
 
-开启 `split_large_pdfs` 时，DeepSeek 按 `deepseek_pages_per_request`（默认 8 页）分片，MinerU 按 `max_pages_per_extraction`（默认 200 页）分片。每个分片对应一条独立的 `extract_jobs` 记录。中断后重新执行 `ingest start --execute` 或 `ingest resume --execute` 时，系统会检查所有 segment 的状态：已完成的直接复用，未完成的继续 poll/download，全部 segment 就绪后再执行本地合并与标准化。
+开启 `split_large_pdfs` 时，DeepSeek 默认整件上传，超过 `deepseek_pages_per_request`（默认 1,000 页）或 100 MiB 时按实际子文件体积拆分。MinerU 仍使用 `max_pages_per_extraction`（默认 200 页）。每片独立记录任务。`ingest resume <JOB_ID> --execute` 沿用已保存的分片边界，复用已完成分片。全部就绪后按原页序合并与标准化。
 
 **Embedding 去重：** 通过 batch hash（profile hash + document ID + chunk hashes）检测已完成的 embedding batch，命中时返回 `reused_existing=true`，完全不调用 API。
 
@@ -847,10 +859,14 @@ curl -X POST http://127.0.0.1:8765/ingest/start \
 
 ### 7.1 工具列表
 
-> 当前状态：以下工具函数已实现并可通过 Python API 直接调用，但尚未接入 MCP 服务器/传输层（如 `stdio`、`sse`）。因此 `zoterorag mcp` 命令或 MCP 外部调用暂时不可用，后续会补充 server 封装与启动入口。
+用 `zoterorag mcp` 或 `python -m zoterorag.mcp` 启动 stdio 服务。阅读工具只提供检查、快照查询和写入预演。
 
 | 工具名 | 用途 | 图片安全 |
 |--------|------|---------|
+| `zotero_rag_check_parent` | 实时对照父条目、SQLite 和 RAG | 无图片 |
+| `zotero_rag_search_reading_records` | 显式查子笔记与 PDF 批注，按 `record_key` 展开 | 无图片 |
+| `zotero_rag_plan_reading_record` | 预演带 `[AI]` 前缀的新增记录 | 无图片 |
+| `zotero_rag_inspect_state` / `zotero_rag_inspect_json` | 固定视图或传入数据的检查 | N/A |
 | `zotero_rag_status` | 运行时状态和进度 | N/A |
 | `zotero_rag_list_models` | 列出 embedding 模型 | N/A |
 | `zotero_rag_metadata_search` | 元数据搜索（作者/年份/集合/BM25 等） | 强制无图片 |
@@ -864,18 +880,20 @@ curl -X POST http://127.0.0.1:8765/ingest/start \
 
 - **`zotero_rag_search_text`**：始终使用 `consumer=llm_text`, `image_return=none`，**决不**返回图片内容
 - **`zotero_rag_search_multimodal`**：默认 `consumer=llm_text`（无图片）；仅当显式声明 `consumer=llm_multimodal` 且请求 `file_ref` 或 `base64` 时才返回图片
-- **`zotero_rag_get_document`**：默认 `consumer=llm_text`，移除图片 chunk
+- **`zotero_rag_get_document`**：默认 `consumer=llm_text`，只列文本块。显式按图像块 ID 查询可读图注，无图片路径
 - **错误处理**：Rerank 错误作为警告返回而非崩溃；向量索引不可用时返回空结果 + 警告
 
 ### 7.3 多源搜索 (`zotero_rag_search_text`)
 
-此工具同时查询三个来源并标记出处：
+默认只启用 `include_vector=true`。另两路按需传 `include_metadata=true` 或 `include_fulltext=true`。可用来源如下。
 - **metadata** — Zotero 条目元数据（标题/作者/摘要）
 - **fulltext** — 标准化全文 chunk（FTS5，失败时 LIKE 回退）
 - **text_vector** — 文本向量搜索（embedding API）
 
 
-每个结果标注 `retrieval_source` 字段。
+常规结果在 `metadata.retrieval_source` 标明来源。阅读记录只在响应级显示 `reading_hints` 计数。显式查询也可用 `POST /search/reading-records`。
+
+文本和图文工具支持 `distinct_documents=true` 找论文、用 `document_id` 限定论文、用 `context_chars` 控制 JSON 字符数。可从前 20 条正文 40,000 字符、图文 15,000 字符开始。图文精简模式用 `image_return="none"`。需要时加 `preview_chars`，截断后用 `zotero_rag_get_document(document_id=..., chunk_id=...)` 核对。详见[检索实验与上下文](ZOTERO_READING_RECORDS.md)。
 
 ---
 
@@ -1000,7 +1018,7 @@ zoterorag progress
 zoterorag status
 
 # 9. 中断后恢复
-zoterorag ingest resume --job-id <JOB_ID>
+zoterorag ingest resume <JOB_ID>
 
 # 10. 校验
 zoterorag vectors verify --profile qwen3vl_cloud_2560_text
@@ -1058,7 +1076,7 @@ zoterorag ingest start --zotero-key <SINGLE_KEY> --execute
 
 ### 11.1 核心设计原则
 
-1. **Zotero 只读**：所有操作通过影子副本（`data/shadow/zotero.sqlite`）进行，绝不写入 Zotero 主库
+1. 扫描只读 Zotero SQLite，阅读快照取自 Local API。只有 `reading note/annotate` 显式执行时才会通过已授权的本地 CLI 新增记录，项目不直接写 Zotero SQLite。
 2. **断点可恢复**：每个阶段完成后写入 checkpoint，中断后从最远安全点继续
 3. **API 去重**：通过 hash 检测已缓存的 MinerU 批处理和 Embedding batch，避免重复调用
 4. **单写入器**：SQLite 通过 WAL 模式和单 writer 线程保证一致性

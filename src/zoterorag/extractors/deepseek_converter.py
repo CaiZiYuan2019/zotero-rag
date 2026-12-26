@@ -22,12 +22,16 @@ def html_table_to_md(fragment: str) -> str:
             super().__init__()
             self.rows, self.row, self.cell, self.in_cell = [], [], [], False
             self.preamble = []
+            self.first_spans = []
 
         def handle_starttag(self, tag, attrs):
             if tag == "tr":
                 self.row = []
             elif tag in ("td", "th"):
                 self.in_cell, self.cell = True, []
+                if not self.rows:
+                    values = dict(attrs)
+                    self.first_spans.append((values.get("rowspan", "1"), values.get("colspan", "1")))
 
         def handle_endtag(self, tag):
             if tag in ("td", "th") and self.in_cell:
@@ -49,6 +53,19 @@ def html_table_to_md(fragment: str) -> str:
         p.rows.append(p.row)
     if not p.rows:
         return fragment
+    # A grouped two-row header must preserve the model names in every split.
+    spans = p.first_spans
+    if (len(p.rows) >= 3 and len(spans) == len(p.rows[0])
+            and any(height == "2" for height, _ in spans)
+            and any(width != "1" for _, width in spans)
+            and all(height in ("1", "2") and width and re.fullmatch(r"[1-9][0-9]{0,2}", width)
+                    for height, width in spans)):
+        children = iter(p.rows[1])
+        if (sum(int(w) for h, w in spans if h == "1") == len(p.rows[1])
+                and sum(int(w) for _, w in spans) == max(map(len, p.rows[2:]))):
+            header = [name if h == "2" else f"{name} / {next(children)}"
+                      for name, (h, w) in zip(p.rows[0], spans) for _ in range(int(w))]
+            p.rows[:2] = [header]
     width = max(len(r) for r in p.rows)
     rows = [r + [""] * (width - len(r)) for r in p.rows]
 
@@ -81,10 +98,17 @@ def parse_page(text: str):
     for i, match in enumerate(matches):
         label = match[1].strip().lower()
         box = [float(value) for value in match[2].split(",")]
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        content = text[match.end() : end].strip()
+        # Some multi-panel charts contain zero-area placeholder images.
+        # Keep an auditable marker instead of invalidating the whole upload.
+        if (label == "image" and len(box) == 4 and 0 <= box[0] <= box[2] <= 1000
+                and 0 <= box[1] <= box[3] <= 1000 and (box[0] == box[2] or box[1] == box[3])):
+            yield "empty_image_box", box, content
+            continue
         if len(box) != 4 or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
             raise ValueError("Invalid DeepSeek OCR layout box")
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        yield label, box, text[match.end() : end].strip()
+        yield label, box, content
 
 
 def _document_text(content: str, image_targets: set[str]) -> str:
@@ -92,6 +116,17 @@ def _document_text(content: str, image_targets: set[str]) -> str:
     # converter can create a legitimate image reference from an OCR response.
     content = MARKDOWN_IMAGE_RE.sub(lambda m: m[0] if m[2] in image_targets else m[1][2:-2], content)
     return re.sub(r"<img\b[^>]*(?:>|$)", "", content, flags=re.IGNORECASE)
+
+
+def _native_caption(pdf_page, doi: str) -> str | None:
+    """Recover a dropped caption only for an unambiguous numbered figure DOI."""
+    match = re.fullmatch(r"(?:doi:\s*|https?://doi\.org/)?10\.\d+/\S+\.g(\d+)", doi, re.I)
+    if not match:
+        return None
+    number = match[1].lstrip('0') or '0'
+    prefix = re.compile(rf"^Fig(?:ure)?\.?\s*0*{number}[.:|]\s+", re.I)
+    hits = [b[4] for b in pdf_page.get_text('blocks') if b[6] == 0 and prefix.match(b[4].strip())]
+    return ' '.join(hits[0].split()) if len(hits) == 1 else None
 
 
 def convert_pages(pages: list[dict], doc, source_indices: list[int], out_dir: Path, dpi: int) -> None:
@@ -108,9 +143,24 @@ def convert_pages(pages: list[dict], doc, source_indices: list[int], out_dir: Pa
         original_idx = source_indices[idx]
         number = original_idx + 1
         figure = 0
+        awaiting_caption = False
         for label, box, content in parse_page(page["text"]):
-            content = strip_tags(content)
-            block = {"page_idx": idx, "source_page_idx": original_idx, "type": "text"}
+            content = _document_text(strip_tags(content), set())
+            if label == 'image':
+                awaiting_caption = True
+            elif label == 'image_caption':
+                awaiting_caption = False
+            elif awaiting_caption and label == 'text':
+                native = _native_caption(doc[idx], content)
+                if native:
+                    native = _document_text(native, set())
+                    paragraph = f"*{native}*"
+                    blocks.append(dict(page_idx=idx, source_page_idx=original_idx, type='text',
+                                       label='image_caption', text=native, markdown=paragraph,
+                                       source='pdf_text_layer'))
+                    markdown.append(paragraph)
+                awaiting_caption = False
+            block = {"page_idx": idx, "source_page_idx": original_idx, "type": "text", "label": label}
             if box is not None:
                 block["bbox"] = box
             if label == "image":
@@ -143,6 +193,8 @@ def convert_pages(pages: list[dict], doc, source_indices: list[int], out_dir: Pa
             else:
                 block["text"] = content
                 paragraph = f"*{content}*" if label == "image_caption" and content else content
+            paragraph = _document_text(paragraph, image_targets)
+            block["markdown"] = paragraph
             markdown.append(paragraph)
             blocks.append(block)
     (out_dir / "deepseek_content_list.json").write_text(

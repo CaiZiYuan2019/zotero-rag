@@ -1,5 +1,8 @@
 from .tools import (
     McpToolContext,
+    zotero_rag_check_parent,
+    zotero_rag_plan_reading_record,
+    zotero_rag_search_reading_records,
     zotero_rag_get_document,
     zotero_rag_list_collections,
     zotero_rag_list_models,
@@ -12,6 +15,9 @@ from .tools import (
 
 __all__ = [
     "McpToolContext",
+    "zotero_rag_check_parent",
+    "zotero_rag_plan_reading_record",
+    "zotero_rag_search_reading_records",
     "zotero_rag_get_document",
     "zotero_rag_list_collections",
     "zotero_rag_list_models",

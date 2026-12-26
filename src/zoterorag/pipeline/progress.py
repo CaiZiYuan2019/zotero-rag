@@ -7,6 +7,7 @@ from typing import Any
 
 from ..db import StateLedger
 from ..extractors import build_extract_recovery_plan
+from ..zotero.roles import INCLUDED, pdf_block_reason
 from .ingest import create_ingest_plan
 
 
@@ -81,7 +82,9 @@ def summarize_jobs(jobs: list[dict[str, Any]], *, recent_limit: int) -> dict[str
 
 def summarize_library(attachments: list[dict[str, Any]]) -> dict[str, Any]:
     by_classification = Counter(item["classification"] for item in attachments)
-    buildable = by_classification.get("included_auto", 0) + by_classification.get("included_manual", 0)
+    buildable = sum(
+        row["classification"] in INCLUDED and not pdf_block_reason(row) for row in attachments
+    )
     return {
         "attachment_count": len(attachments),
         "buildable_count": buildable,

@@ -12,6 +12,7 @@ import uuid
 
 from ..db import StateLedger
 from ..db.state import utc_now
+from ..zotero.roles import require_body_source
 from .base import ExtractorProvider, StubExtractorProvider
 from .cache import (
     canonical_selected_pages,
@@ -371,6 +372,7 @@ class ExtractionManager:
         is the correct recovery.
         """
         input_file = Path(request.input_file)
+        require_body_source(self.ledger, request.attachment_key, path=input_file)
         # Single source of truth for the cache-key derivation lives in
         # extraction_cache_context(); the ingest split path uses the same
         # helper to map segments back to their persisted jobs (H3).
@@ -709,6 +711,9 @@ class ExtractionManager:
         payload = dict(job.get("payload") or {})
         source_pdf_text = payload.get("source_pdf") or payload.get("input_file")
         source_pdf = Path(source_pdf_text) if source_pdf_text else None
+        if self.provider.name == "deepseek":
+            # DeepSeek sends the actual PDF in download(), including on resume.
+            require_body_source(self.ledger, job.get("attachment_key"), path=source_pdf)
         options = payload.get("options") or {}
         api_key = self._acquire_key_with_wait(prefer_alias=self._job_key_alias(job))
         if api_key is None and self.key_pool.has_keys():
@@ -852,6 +857,7 @@ class ExtractionManager:
             if not input_file_text:
                 raise RuntimeError("cannot resubmit extract job without payload.input_file")
             input_file = Path(input_file_text)
+            require_body_source(self.ledger, job.get("attachment_key"), path=input_file)
             if not input_file.is_file():
                 raise FileNotFoundError(f"extract input file no longer exists: {input_file}")
             options = dict(payload.get("options") or {})

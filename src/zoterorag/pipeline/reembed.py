@@ -6,8 +6,9 @@ import traceback
 from typing import Any
 
 from ..db import JobEvent, StateLedger
+from ..zotero.roles import pdf_block_reason
 from ..embeddings import IndexResult, publish_staged_documents, stage_indexed_document
-from ..embeddings.indexer import require_embedding_profile, vector_path_for_profile
+from ..embeddings.indexer import expected_layout_batch, require_embedding_profile, vector_path_for_profile
 from ..embeddings.profile import embedding_profile_hash
 from ..index import open_vector_store
 from ..search.results import RerankNotSupportedError
@@ -301,11 +302,13 @@ def plan_normalized_document(
     chunks = ledger.list_chunks(artifact["document_id"], chunk_type=chunk_type)
     stage_name = f"embed:{profile_name}"
     checkpoint = ledger.get_checkpoint(artifact["document_id"], stage_name)
+    expected = expected_layout_batch(ledger, artifact, profile, chunks=chunks)
     active_vector = active_document_vector_state(
         profile=profile,
         document_id=artifact["document_id"],
         chunk_type=chunk_type,
         vector_store_dir=vector_store_dir,
+        check_batch=expected is not None,
     )
     active_vector_chunks = active_vector["chunk_count"]
     active_profile_hashes = active_vector["profile_hashes"]
@@ -316,9 +319,16 @@ def plan_normalized_document(
     status = "pending"
     reason = "not_indexed"
     checkpoint_hash = None
-    if not chunks:
+    attachment = ledger.get_attachment(artifact.get("attachment_key") or artifact["document_id"])
+    role_block = pdf_block_reason(attachment) if attachment else None
+    if role_block:
+        status = "blocked"
+        reason = role_block
+    elif not chunks:
         status = "blocked"
         reason = f"no_{chunk_type}_chunks"
+    elif expected and active_vectors_match_profile and active_vector.get("batch_hashes") != [expected]:
+        reason = "layout_inputs_changed"
     elif checkpoint is not None and checkpoint["status"] == "indexed" and not force:
         checkpoint_hash = checkpoint.get("payload", {}).get("profile_hash")
         if checkpoint_hash == profile_hash and active_vectors_match_profile:
@@ -354,6 +364,7 @@ def active_document_vector_state(
     document_id: str,
     chunk_type: str,
     vector_store_dir: str | Path | None,
+    check_batch: bool = False,
 ) -> dict[str, Any]:
     if vector_store_dir is None:
         return {"chunk_count": None, "profile_hashes": []}
@@ -380,6 +391,9 @@ def active_document_vector_state(
         return {
             "chunk_count": store.document_counts(document_id, modality=chunk_type)["chunks"],
             "profile_hashes": profile_hashes,
+            "batch_hashes": sorted(store.document_metadata_values(
+                document_id, "embedding_batch_hash", modality=chunk_type
+            )) if check_batch else [],
         }
     finally:
         store.close()

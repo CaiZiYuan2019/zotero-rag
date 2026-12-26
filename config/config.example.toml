@@ -19,8 +19,12 @@ tool_timeout = 30.0
 provider = "deepseek"
 # Maximum parallel DeepSeek OCR requests and pages sent per segment.
 deepseek_concurrency = 15
-deepseek_pages_per_request = 8
-# Split PDFs larger than max_pages_per_extraction into multiple MinerU jobs.
+deepseek_pages_per_request = 1000
+# Soft window and maximum sentence overlap for rich DeepSeek blocks (approximate tokens).
+layout_target = 512
+layout_overlap = 64
+# Split DeepSeek uploads above the configured page limit or 100 MiB.
+# For MinerU, the page limit is max_pages_per_extraction.
 # Requires PyMuPDF (fitz) to detect page counts automatically.
 split_large_pdfs = true
 max_pages_per_extraction = 200

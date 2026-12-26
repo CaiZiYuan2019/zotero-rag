@@ -4,12 +4,15 @@ ZoteroRAG 是一个面向个人文献库的本地优先检索系统。它读取 
 
 项目的重点是让已有的 Zotero 工作流继续承担文献管理、阅读和 Word 引用。ZoteroRAG 负责构建可恢复、可检查、可增量更新的检索数据层，并保留文献、父条目、附件、解析产物和检索结果之间的身份信息。
 
+[Zotero 接入、阅读记录、检索试验和重建规划](docs/ZOTERO_READING_RECORDS.md)包含一篇论文的完整检查流程、双语 PDF 的批注回跳、OCR 预算与迁移验收。正式重建需要另行执行。
+
 ## 能做什么
 
 - 从 Zotero 数据库和附件目录建立只读影子库，并同步条目、集合、父条目和附件关系。
+- 通过 Zotero Desktop 的 Local API 对照个人库、SQLite 和扫描记录。手动刷新条目子笔记及原版、双语版的原生批注，默认搜索只给计数。
 - 以 DeepSeek OCR 作为默认 PDF 提取服务，同时保留 MinerU 作为可切换的提取后端。
 - 将 OCR 结果统一整理为 Markdown、图片资源、文本块和图片块，供后续全文检索与向量检索共同使用。
-- 使用 `qwen3-vl-embedding` 作为默认向量模型，覆盖文本向量和多模态向量。图片块会结合图片标题以及前后文生成检索表示。
+- 使用 `qwen3-vl-embedding` 作为默认向量模型，覆盖文本向量和多模态向量。新版图片块结合图注、论文标题和节名。可按文档查证、按页回跳和限制 MCP 结果长度。
 - 支持增量建库、分段 OCR、断点恢复、缓存复用、失败重试、人工纳入或排除以及向量重建。
 - 同时提供元数据搜索、全文搜索、文本向量搜索和多模态搜索。
 - 通过命令行、FastAPI 和 MCP stdio 暴露本地能力，便于脚本、编辑器和 agent 使用。
@@ -21,6 +24,7 @@ ZoteroRAG 是一个面向个人文献库的本地优先检索系统。它读取 
 flowchart LR
     Z[Zotero 原始库] --> S[只读影子库与扫描]
     S --> L[SQLite 状态账本]
+    Z -->|Local API 手动刷新| A[阅读记录快照]
     L --> E[PDF 提取<br/>DeepSeek OCR / MinerU]
     E --> N[Markdown、图片与统一内容块]
     N --> T[全文检索]
@@ -29,6 +33,7 @@ flowchart LR
     T --> R[CLI / API / MCP]
     V --> R
     M --> R
+    A -->|计数或显式查阅| R
 ```
 
 运行时数据和原始 Zotero 库分开保存。ZoteroRAG 的解析 Markdown 与图片适合定位检索依据，原始 PDF 仍应通过 Zotero 进行最终阅读和上下文核对。
@@ -101,6 +106,8 @@ MINERU_KEY=your_mineru_key
 
 ### 3. 初始化并扫描 Zotero
 
+已有库升级前请先备份。新版首次打开账本会增量升级表结构，已有正文和向量保留。
+
 ```powershell
 zoterorag init-state
 zoterorag providers status
@@ -109,7 +116,21 @@ zoterorag scan
 
 `scan` 会刷新 Zotero 影子库，识别新增或变更的附件，并将元数据和集合关系写入本地状态账本。首次使用前应先检查扫描结果，再开始耗时的提取和嵌入任务。
 
-### 4. 增量建库
+### 4. 单篇入库和阅读记录
+
+先按父条目检查本机状态。`reading check` 和 `ocr-plan` 只读，`reading refresh` 只更新本地阅读快照。
+
+~~~powershell
+zoterorag reading check --parent-key <PARENT_KEY>
+zoterorag reading refresh --parent-key <PARENT_KEY>
+zoterorag reading search --parent-key <PARENT_KEY>
+zoterorag ocr-plan --zotero-key <PDF_KEY>
+zoterorag ingest start --zotero-key <PDF_KEY> --checked-parent <PARENT_KEY>
+~~~
+
+确认书目、原版、审核状态和费用后，用 `zoterorag ingest resume <JOB_ID> --execute` 执行对应计划。已标明的双语件只供阅读。只写笔记可单独走 `reading note` 或 `reading annotate` 预演，显式追加 `--execute` 才会调用已授权的本机 Zotero CLI 新增并回读。不会自动入库。
+
+### 5. 批量增量建库
 
 先生成计划：
 
@@ -212,11 +233,12 @@ src/zoterorag/
 ├── cli.py                 # 命令行入口
 ├── api/                   # FastAPI 服务
 ├── mcp/                   # MCP stdio 服务
-├── extraction/            # DeepSeek / MinerU 提取和任务恢复
-├── normalization/         # Markdown、图片和内容块标准化
+├── extractors/            # DeepSeek / MinerU 提取和任务恢复
+├── normalize/             # Markdown、图片和内容块标准化
 ├── embeddings/            # Qwen3-VL 嵌入和索引
 ├── search/                # 元数据、全文和向量检索
-├── storage/               # SQLite 状态账本与运行时数据
+├── zotero/                # 扫描、个人库检查、阅读记录与 Agent 写入预演
+├── db/                    # SQLite 状态账本与运行时数据
 └── documents.py           # Zotero 文档与附件关系
 ```
 

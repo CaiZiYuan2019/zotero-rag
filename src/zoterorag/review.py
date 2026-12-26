@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from .db import StateLedger
+from .zotero.roles import INCLUDED, pdf_block_reason
 
 
 def explain_attachment_review(ledger: StateLedger, attachment_key: str) -> dict[str, Any]:
@@ -35,6 +36,9 @@ def explain_attachment_review(ledger: StateLedger, attachment_key: str) -> dict[
 def public_attachment_facts(attachment: dict[str, Any]) -> dict[str, Any]:
     return {
         "parent_key": attachment.get("parent_key"),
+        "pdf_role": attachment.get("pdf_role"),
+        "original_attachment_key": attachment.get("original_attachment_key"),
+        "body_block": pdf_block_reason(attachment),
         "content_type": attachment.get("content_type"),
         "relative_path": attachment.get("relative_path"),
         "title": attachment.get("title"),
@@ -68,7 +72,9 @@ def policy_notes_for_attachment(
         notes.append("missing_file_blocks_pdf_extraction_until_storage_is_available")
     if attachment["classification"] == "report_only":
         notes.append("non_pdf_attachment_is_reported_but_not_queued_for_pdf_conversion")
-    if attachment["classification"] in {"included_auto", "included_manual"} and attachment.get("file_exists"):
+    if pdf_block_reason(attachment) and attachment["classification"] in INCLUDED:
+        notes.append(pdf_block_reason(attachment))
+    elif attachment["classification"] in INCLUDED and attachment.get("file_exists"):
         notes.append("attachment_is_eligible_for_ingest_planning")
     return notes
 
@@ -106,4 +112,6 @@ def suggested_review_actions(
                 "effect": "resolve_review_queue_entry",
             }
         )
+    if attachment.get("pdf_role") == "bilingual":
+        return [action for action in actions if action["action"] not in {"include", "decide"}]
     return actions

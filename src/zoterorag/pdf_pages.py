@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import RLock
+
+
+# PyMuPDF cannot be used concurrently even for different PDFs. Share one
+# process lock across OCR workers and MCP inspection/annotation calls.
+PDF_LOCK = RLock()
 
 
 def get_pdf_page_count(path: str | Path) -> int | None:
@@ -19,7 +25,7 @@ def get_pdf_page_count(path: str | Path) -> int | None:
     try:
         import fitz  # type: ignore[import-not-found]
 
-        with fitz.open(str(file_path)) as doc:
-            return doc.page_count
+        with PDF_LOCK, fitz.open(str(file_path)) as doc:
+            return doc.page_count if doc.is_pdf and not doc.needs_pass else None
     except Exception:
         return None
